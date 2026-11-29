@@ -656,8 +656,10 @@ static void bilgi_paneli_ciz(cairo_t *cr, double px, double py, double pw, doubl
 		const char *durum_etiketi;
 		if (ek->referansa_gore_degisen_px == 0) {
 			durum_etiketi = "İlk sahneye döndü / birebir aynı";
-		} else {
+		} else if (!bolge_paket->durgun) {
 			durum_etiketi = "Yeni beliren içerik var";
+		} else {
+			durum_etiketi = "İlk sahneye göre farklı — sabit duruyor";
 		}
 		snprintf(satir, sizeof(satir),
 			 "Eylem öncesiyle karşılaştırma: %s (%s)",
