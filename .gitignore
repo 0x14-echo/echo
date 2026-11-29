@@ -1,0 +1,5 @@
+*.o
+*.mp4
+echo-parca1
+echo-parca1-asan
+tests/test_parca1
