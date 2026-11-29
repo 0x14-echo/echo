@@ -653,17 +653,15 @@ static void bilgi_paneli_ciz(cairo_t *cr, double px, double py, double pw, doubl
 
 	if (bolge_paket->eylem_karsilastirma.mevcut) {
 		const echo_eylem_karsilastirma *ek = &bolge_paket->eylem_karsilastirma;
-		const char *durum_etiketi;
 		if (ek->referansa_gore_degisen_px == 0) {
-			durum_etiketi = "İlk sahneye döndü / birebir aynı";
-		} else if (!bolge_paket->durgun) {
-			durum_etiketi = "Yeni beliren içerik var";
+			snprintf(satir, sizeof(satir),
+				 "Eylem öncesiyle karşılaştırma: %s (İlk sahneyle aynı)",
+				 ek->eylem.ham_metin);
 		} else {
-			durum_etiketi = "İlk sahneye göre farklı — sabit duruyor";
+			snprintf(satir, sizeof(satir),
+				 "Eylem öncesiyle karşılaştırma: %s (yön benzerliği=%.3f)",
+				 ek->eylem.ham_metin, ek->sahne_farki.yon_benzerligi);
 		}
-		snprintf(satir, sizeof(satir),
-			 "Eylem öncesiyle karşılaştırma: %s (%s)",
-			 ek->eylem.ham_metin, durum_etiketi);
 		cairo_move_to(cr, px + 16.0, py + 234.0);
 		cairo_show_text(cr, satir);
 
