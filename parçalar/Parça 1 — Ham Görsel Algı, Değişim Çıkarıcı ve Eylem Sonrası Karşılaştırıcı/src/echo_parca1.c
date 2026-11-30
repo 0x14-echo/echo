@@ -424,6 +424,12 @@ static size_t bagli_bolgeleri_ayir(echo_parca1_motor *m,
 				double ort_mag = (double)siddet_toplam / (double)px_sayisi;
 				double var_mag = (mag_kare_toplam / (double)px_sayisi) - (ort_mag * ort_mag);
 				if (var_mag > 0.0) {
+					/*
+					 * İLERDE BAKILACAK: Buradaki 2.0 çarpanı şimdilik mevcut
+					 * gözlem koşulları için yeterlidir; ileride farklı sahne/dağılım
+					 * şartları ortaya çıktığında yeniden değerlendirilip gerekirse
+					 * dağılımdan tamamen uyarlamalı bir ayrıma geçirilecektir.
+					 */
 					double sinir = ort_mag + 2.0 * sqrt(var_mag);
 					size_t odak_sayisi = 0;
 					size_t qi;
