@@ -348,6 +348,7 @@ typedef struct echo_test_zincir_ayar {
 	const char *el_kanal_yolu;  /* El  -> Sinaps -> ML ayrı ham hareket kanalı (opsiyonel) */
 	const char *rapor_yolu;     /* Opsiyonel: özet raporun yazılacağı dosya */
 	int pencere_ac;             /* 1 ise ekranda Always-On-Top canlı X11/Cairo penceresi açar */
+	int ayrinti_acik;           /* 0 = sade görsel görünüm (varsayılan), 1 = sayısal ayrıntı paneli */
 } echo_test_zincir_ayar;
 
 int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar);

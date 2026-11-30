@@ -60,6 +60,7 @@ static void yardim_yaz(const char *prog)
 	       "  --test-zincir            Gerçek Göz/El akışıyla canlı zincir penceresi + MP4 doğrulama kipini açar\n"
 	       "  --kare N                 Test kipinde işlenecek gözlem karesi sayısı (0 = Q/Esc/Ctrl+C'ye kadar)\n"
 	       "  --video DOSYA.mp4        Test videosu çıkış yolu (varsayılan: parca2_test_zincir.mp4)\n"
+	       "  --ayrinti                Canlı pencerede sayısal/teknik ayrıntıları açık başlatır (varsayılan: kapalı)\n"
 	       "  --pencere-kapali         Canlı X11 penceresi açmadan yalnızca terminal + video çalıştırır\n"
 	       "  --rapor DOSYA            Oturum sonu özet raporunu ayrıca belirtilen dosyaya yazar\n"
 	       "  --ekran GxY              Göz retina çözünürlüğü (varsayılan: 1920x1200)\n"
@@ -557,10 +558,13 @@ int main(int argc, char **argv)
 	test_ayar.el_kanal_yolu = NULL;
 	test_ayar.rapor_yolu = NULL;
 	test_ayar.pencere_ac = 1;
+	test_ayar.ayrinti_acik = 0;
 
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--test-zincir") == 0) {
 			test_zincir = 1;
+		} else if (strcmp(argv[i], "--ayrinti") == 0) {
+			test_ayar.ayrinti_acik = 1;
 		} else if (strcmp(argv[i], "--kare") == 0 && i + 1 < argc) {
 			test_ayar.kare_sayisi = (int32_t)strtol(argv[++i], NULL, 10);
 			if (test_ayar.kare_sayisi < 0) {

@@ -46,6 +46,7 @@ Gerçek zamanlı çift iş parçacıklı (`Göz` okuyucu + ayrı `El` `pthread` 
 ```
 
 Canlı pencere kısayolları:
+- `D` — Sayısal/teknik ayrıntı panelini açar veya kapatır (varsayılan: metrik boğuntusuz sade görsel görünüm; `--ayrinti` ile açık başlatılabilir).
 - `N` — Yeni deneyim zinciri başlatır (önceki hiçbir zincir silinmez).
 - `C` — Anlık sahneyi canlı zincire kaydeder.
 - `Q` / `Esc` / `Ctrl+C` — Oturumu bitirir ve zaman damgalı Türkçe bölüm işaretleriyle MP4 videosunu kaydeder.
