@@ -330,10 +330,13 @@ void echo_parca2_durum_yazdir(const echo_parca2_motor *m, FILE *cikti);
 /* ----------------------------------------- zorunlu doğrulama: --test-zincir */
 
 typedef struct echo_test_zincir_ayar {
-	int32_t genislik;          /* Varsayılan: 1920 */
-	int32_t yukseklik;         /* Varsayılan: 1200 */
-	echo_akis_modu akis_modu;  /* Varsayılan: ECHO_AKIS_STANDART */
-	const char *rapor_yolu;    /* Opsiyonel: çıktının kopyalanacağı dosya */
+	int32_t kare_sayisi;        /* 0 ise kullanıcı Q/Esc/Ctrl+C basana kadar canlı çalışır */
+	echo_akis_modu akis_modu;   /* Varsayılan: ECHO_AKIS_STANDART */
+	const char *video_yolu;     /* MP4 kayıt dosyası (varsayılan: parca2_test_zincir.mp4) */
+	const char *el_kanal_yolu;  /* Gerçek El -> Sinaps -> Parça 2 ham hareket kanalı (opsiyonel) */
+	const char *rapor_yolu;     /* Opsiyonel: özet raporun yazılacağı dosya */
+	int pencere_ac;             /* 1 ise ekranda Always-On-Top canlı X11/Cairo penceresi açar */
+	int canli_senaryo;          /* 1 ise ekranda gerçek X11 etkileşim tahtasıyla canlı senaryoları oynatır */
 } echo_test_zincir_ayar;
 
 int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar);

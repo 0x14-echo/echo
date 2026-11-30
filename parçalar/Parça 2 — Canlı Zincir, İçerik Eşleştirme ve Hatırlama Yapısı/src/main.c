@@ -2,9 +2,10 @@
  * main.c — echo Parça 2 komut satırı arayüzü.
  *
  * Desteklenen çalışma kipleri:
- *   1. Zorunlu doğrulama kipi (--test-zincir):
- *      Parça 1'in gerçek tam çözünürlüklü algı çıktıları ve El'den ayrı gelen
- *      ham hareketlerle tüm 5 Parça 2 işlemini canlı olarak doğrular.
+ *   1. Canlı gerçek ekran doğrulama kipi (--test-zincir):
+ *      Gerçek X11 ekranında MIT-SHM + XFixes + XInput2 (veya --el-kanal) ile
+ *      canlı Parça 1 -> Parça 2 zincir akışı, ekranda her zaman üstte canlı
+ *      Cairo/X11 penceresi ve zaman damgalı Türkçe bölüm işaretli MP4 video.
  *   2. Canlı akış kipi:
  *      - Göz -> Sinaps -> Parça 1 -> Parça 2 (--goz-kanal veya stdin)
  *      - El  -> Sinaps -> Parça 2 (--el-kanal, yolda birleştirilmeden ayrı)
@@ -32,15 +33,19 @@ static void yardim_yaz(const char *prog)
 {
 	printf("echo Parça 2 (%s) — Canlı Zincir, İçerik Eşleştirme ve Hatırlama Yapısı\n\n"
 	       "Kullanım:\n"
-	       "  %s --test-zincir [--ekran GxY] [--akis standart|serbest] [--rapor DOSYA]\n"
+	       "  %s --test-zincir [seçenekler]\n"
 	       "  %s [--ekran GxY] [--goz-kanal DOSYA] [--el-kanal DOSYA] [--akis standart|serbest]\n\n"
 	       "Seçenekler:\n"
-	       "  --test-zincir            Parça 1'in gerçek çıktılarıyla canlı zincir doğrulama kipini çalıştırır\n"
-	       "  --ekran GxY              Ekran çözünürlüğü (varsayılan: 1920x1200)\n"
+	       "  --test-zincir            Gerçek ekranda canlı zincir penceresi + MP4 doğrulama kipini açar\n"
+	       "  --canli-senaryo          --test-zincir içinde gerçek X11 etkileşim tahtasıyla canlı senaryoyu oynatır\n"
+	       "  --kare N                 Test kipinde yakalanacak kare sayısı (0 = Q/Esc/Ctrl+C'ye kadar)\n"
+	       "  --video DOSYA.mp4        Test videosu çıkış yolu (varsayılan: parca2_test_zincir.mp4)\n"
+	       "  --pencere-kapali         Canlı X11 penceresi açmadan yalnızca terminal + video çalıştırır\n"
+	       "  --rapor DOSYA            Oturum sonu özet raporunu ayrıca belirtilen dosyaya yazar\n"
+	       "  --ekran GxY              Akış kipinde ekran çözünürlüğü (varsayılan: 1920x1200)\n"
 	       "  --goz-kanal DOSYA        Göz -> Sinaps -> Parça 1 -> Parça 2 ham piksel akışı (varsayılan: stdin)\n"
 	       "  --el-kanal DOSYA         El  -> Sinaps -> Parça 2 ayrı ham hareket akışı\n"
 	       "  --akis standart|serbest  Akış düzeni (varsayılan: standart)\n"
-	       "  --rapor DOSYA            --test-zincir çıktısını ayrıca belirtilen dosyaya yazar\n"
 	       "  --surum                  Sürüm bilgisini gösterir\n"
 	       "  -h, --yardim             Bu yardım metnini gösterir\n",
 	       ECHO_PARCA2_SURUM, prog, prog);
@@ -178,14 +183,29 @@ int main(int argc, char **argv)
 	int i;
 
 	memset(&test_ayar, 0, sizeof(test_ayar));
-	test_ayar.genislik = 1920;
-	test_ayar.yukseklik = 1200;
+	test_ayar.kare_sayisi = 0;
 	test_ayar.akis_modu = ECHO_AKIS_STANDART;
+	test_ayar.video_yolu = "parca2_test_zincir.mp4";
+	test_ayar.el_kanal_yolu = NULL;
 	test_ayar.rapor_yolu = NULL;
+	test_ayar.pencere_ac = 1;
+	test_ayar.canli_senaryo = 0;
 
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--test-zincir") == 0) {
 			test_zincir = 1;
+		} else if (strcmp(argv[i], "--canli-senaryo") == 0) {
+			test_ayar.canli_senaryo = 1;
+		} else if (strcmp(argv[i], "--kare") == 0 && i + 1 < argc) {
+			test_ayar.kare_sayisi = (int32_t)strtol(argv[++i], NULL, 10);
+			if (test_ayar.kare_sayisi < 0) {
+				fprintf(stderr, "echo Parça 2: geçersiz --kare değeri\n");
+				return 2;
+			}
+		} else if (strcmp(argv[i], "--video") == 0 && i + 1 < argc) {
+			test_ayar.video_yolu = argv[++i];
+		} else if (strcmp(argv[i], "--pencere-kapali") == 0) {
+			test_ayar.pencere_ac = 0;
 		} else if (strcmp(argv[i], "--ekran") == 0 && i + 1 < argc) {
 			if (ekran_coz(argv[++i], &ekran_g, &ekran_y) != 0) {
 				fprintf(stderr, "echo Parça 2: geçersiz --ekran biçimi (GxY bekleniyor)\n");
@@ -222,9 +242,8 @@ int main(int argc, char **argv)
 	}
 
 	if (test_zincir) {
-		test_ayar.genislik = ekran_g;
-		test_ayar.yukseklik = ekran_y;
 		test_ayar.akis_modu = akis_modu;
+		test_ayar.el_kanal_yolu = el_yolu;
 		return echo_test_zincir_calistir(&test_ayar) == 0 ? 0 : 1;
 	}
 
