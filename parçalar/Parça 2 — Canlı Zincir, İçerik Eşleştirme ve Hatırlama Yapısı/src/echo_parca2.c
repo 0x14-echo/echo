@@ -57,10 +57,25 @@ static int hareket_ayni_baglam_mi(const echo_el_olayi *a, const echo_el_olayi *b
 		return a->a == b->a;
 	case ECHO_EL_MOVE_ABS:
 	case ECHO_EL_MOVE_REL:
-		return 1;
+		return (a->a == b->a && a->b == b->b);
 	default:
 		return 0;
 	}
+}
+
+static int sahne_birebir_ayni_mi(const echo_yapisal_icerik *a, const echo_yapisal_icerik *b)
+{
+	echo_icerik_karsilastirma f;
+
+	if (a == NULL || b == NULL) {
+		return 0;
+	}
+	f = echo_icerik_karsilastir(a, b);
+	return (f.yeni_beliren_yapi == 0 &&
+		f.kaybolan_yapi == 0 &&
+		f.parlaklik_farki == 0.0 &&
+		f.kenar_enerji_farki == 0.0 &&
+		f.kontrast_farki == 0.0) ? 1 : 0;
 }
 
 static int algi_paketi_derin_kopyala(echo_algi_paketi *hedef, const echo_algi_paketi *kaynak)
@@ -686,22 +701,6 @@ static void geriye_donuk_zenginlestir(echo_parca2_motor *m,
 	}
 }
 
-static const echo_el_olayi *zincirin_son_hareketini_bul(const echo_deneyim_zinciri *z)
-{
-	size_t i;
-
-	if (z == NULL || z->halka_sayisi == 0) {
-		return NULL;
-	}
-	for (i = z->halka_sayisi; i > 0; i--) {
-		const echo_zincir_halkasi *h = &z->halkalar[i - 1];
-		if (h->tur == ECHO_HALKA_HAREKET && h->hareket_mevcut) {
-			return &h->hareket;
-		}
-	}
-	return NULL;
-}
-
 static const echo_zincir_halkasi *zincirin_son_gozlemini_bul(const echo_deneyim_zinciri *z)
 {
 	size_t i;
@@ -830,6 +829,101 @@ int echo_parca2_yeni_zincir_baslat(echo_parca2_motor *m,
 	return 0;
 }
 
+/*
+ * Aktif zincirde en az bir (hareket -> farklı görsel sonuç -> ilk başlangıç
+ * sahnesine birebir dönüş) döngüsü tamamlandıysa 1 döner. Bu durumda yeni
+ * gelen hareket eski zincire karıştırılmadan aynı sahnede ayrı bir dal
+ * (yeni zincir) olarak başlatılır.
+ */
+static int zincir_ilk_sahneye_dondu_mu(const echo_deneyim_zinciri *z,
+				       const echo_zaman *yeni_hareket_zamani)
+{
+	const echo_zincir_halkasi *ilk_g = NULL;
+	const echo_zincir_halkasi *son_h = NULL;
+	int arada_farkli_sonuc = 0;
+	size_t i;
+
+	if (z == NULL || z->halka_sayisi < 3 || z->hareket_sayisi == 0 || z->gozlem_sayisi < 2) {
+		return 0;
+	}
+	son_h = &z->halkalar[z->halka_sayisi - 1];
+	if (son_h->tur != ECHO_HALKA_GOZLEM || !son_h->gozlem_mevcut) {
+		return 0;
+	}
+	/* Sıra dışı geçmiş zamana düşen hareket mevcut zincire aittir */
+	if (zaman_once_mi(yeni_hareket_zamani, &son_h->zaman)) {
+		return 0;
+	}
+
+	for (i = 0; i < z->halka_sayisi; i++) {
+		if (z->halkalar[i].tur == ECHO_HALKA_GOZLEM && z->halkalar[i].gozlem_mevcut) {
+			ilk_g = &z->halkalar[i];
+			break;
+		}
+	}
+	if (ilk_g == NULL || ilk_g == son_h) {
+		return 0;
+	}
+	if (!sahne_birebir_ayni_mi(&ilk_g->gozlem.genel_sahne, &son_h->gozlem.genel_sahne)) {
+		return 0;
+	}
+
+	/* Arada gerçekten farklı bir görsel sonuç yaşandı mı? */
+	for (i = 0; i + 1 < z->halka_sayisi; i++) {
+		const echo_zincir_halkasi *h = &z->halkalar[i];
+		if (h->tur == ECHO_HALKA_GOZLEM && h->gozlem_mevcut && h != ilk_g) {
+			if (!sahne_birebir_ayni_mi(&ilk_g->gozlem.genel_sahne,
+						   &h->gozlem.genel_sahne)) {
+				arada_farkli_sonuc = 1;
+				break;
+			}
+		}
+	}
+	return arada_farkli_sonuc;
+}
+
+static int hatirla_ic(const echo_parca2_motor *m,
+		      const echo_algi_paketi *paket,
+		      const echo_el_olayi *hareketler,
+		      size_t hareket_sayisi,
+		      size_t haric_zincir_indisi,
+		      int haric_zincir_kullan,
+		      echo_hatirlama_sonucu *cikti);
+
+static void zincir_hareket_baglamini_hatirla(echo_parca2_motor *m,
+					     size_t zincir_indisi,
+					     const echo_algi_paketi *paket)
+{
+	const echo_deneyim_zinciri *z = &m->zincirler[zincir_indisi];
+	echo_el_olayi *har_dizi = NULL;
+	size_t har_sayisi = 0;
+	size_t i;
+
+	if (z->hareket_sayisi > 0) {
+		har_dizi = (echo_el_olayi *)malloc(z->hareket_sayisi * sizeof(echo_el_olayi));
+		if (har_dizi != NULL) {
+			for (i = 0; i < z->halka_sayisi; i++) {
+				if (z->halkalar[i].tur == ECHO_HALKA_HAREKET &&
+				    z->halkalar[i].hareket_mevcut) {
+					har_dizi[har_sayisi++] = z->halkalar[i].hareket;
+				}
+			}
+		}
+	} else if (paket->eylem_karsilastirma.mevcut &&
+		   paket->eylem_karsilastirma.eylem.tur != ECHO_EL_BOS) {
+		har_dizi = (echo_el_olayi *)malloc(sizeof(echo_el_olayi));
+		if (har_dizi != NULL) {
+			har_dizi[0] = paket->eylem_karsilastirma.eylem;
+			har_sayisi = 1;
+		}
+	}
+
+	echo_hatirlama_sonucu_yoket(&m->son_hatirlama);
+	(void)hatirla_ic(m, paket, har_dizi, har_sayisi,
+			 zincir_indisi, 1, &m->son_hatirlama);
+	free(har_dizi);
+}
+
 const echo_zincir_halkasi *echo_parca2_el_hareketi_ekle(echo_parca2_motor *m,
 							const echo_el_olayi *olay,
 							const echo_zaman *zaman_opsiyonel)
@@ -849,6 +943,44 @@ const echo_zincir_halkasi *echo_parca2_el_hareketi_ekle(echo_parca2_motor *m,
 		if (echo_parca2_yeni_zincir_baslat(m, "İlk hareket akışı", &simdi) != 0) {
 			return NULL;
 		}
+	} else if (zincir_ilk_sahneye_dondu_mu(&m->zincirler[m->aktif_zincir_indisi], &simdi)) {
+		/*
+		 * Aynı başlangıç sahnesine geri dönülüp yeni bir hareket dalı
+		 * başlatıldı: eski zincir bozulmadan ve silinmeden yeni zincir açılır,
+		 * başlangıç sahnesi yeni zincirin ilk halkası olarak bağlanır.
+		 */
+		const echo_deneyim_zinciri *eski_z = &m->zincirler[m->aktif_zincir_indisi];
+		const echo_zincir_halkasi *son_g = &eski_z->halkalar[eski_z->halka_sayisi - 1];
+		echo_algi_paketi baslangic_kopyasi;
+
+		if (algi_paketi_derin_kopyala(&baslangic_kopyasi, &son_g->gozlem) != 0) {
+			return NULL;
+		}
+		baslangic_kopyasi.eylem_karsilastirma.mevcut = 0;
+		baslangic_kopyasi.durgun = 1;
+		baslangic_kopyasi.toplam_degisen_piksel = 0;
+		baslangic_kopyasi.genel_degisim_siddeti = 0.0;
+		if (baslangic_kopyasi.degisen_parca_sayisi > 0) {
+			size_t pi;
+			for (pi = 0; pi < baslangic_kopyasi.degisen_parca_sayisi; pi++) {
+				echo_yapisal_yoket(&baslangic_kopyasi.degisen_parcalar[pi].onceki_icerik);
+				echo_yapisal_yoket(&baslangic_kopyasi.degisen_parcalar[pi].sonraki_icerik);
+			}
+			free(baslangic_kopyasi.degisen_parcalar);
+			baslangic_kopyasi.degisen_parcalar = NULL;
+			baslangic_kopyasi.degisen_parca_sayisi = 0;
+		}
+
+		if (echo_parca2_yeni_zincir_baslat(m, "Aynı sahnede yeni hareket dalı",
+						   &baslangic_kopyasi.zaman) != 0) {
+			echo_algi_paketi_yoket(&baslangic_kopyasi);
+			return NULL;
+		}
+		if (echo_parca2_gozlem_ekle(m, &baslangic_kopyasi) == NULL) {
+			echo_algi_paketi_yoket(&baslangic_kopyasi);
+			return NULL;
+		}
+		echo_algi_paketi_yoket(&baslangic_kopyasi);
 	}
 
 	z = &m->zincirler[m->aktif_zincir_indisi];
@@ -922,13 +1054,11 @@ const echo_zincir_halkasi *echo_parca2_el_hareketi_ekle(echo_parca2_motor *m,
 	m->son_zincir_indisi = m->aktif_zincir_indisi;
 	m->son_halka_indisi = ekleme_indisi;
 
-	/* Aktif zincirde son gözlem varsa, yeni hareket bağlamıyla hatırlamayı tazele */
+	/* Aktif zincirde son gözlem varsa, tüm hareket bağlamıyla hatırlamayı tazele */
 	{
 		const echo_zincir_halkasi *son_g = zincirin_son_gozlemini_bul(z);
 		if (son_g != NULL) {
-			echo_hatirlama_sonucu_yoket(&m->son_hatirlama);
-			(void)echo_parca2_hatirla(m, &son_g->gozlem, &z->halkalar[ekleme_indisi].hareket,
-						  m->aktif_zincir_indisi, 1, &m->son_hatirlama);
+			zincir_hareket_baglamini_hatirla(m, m->aktif_zincir_indisi, &son_g->gozlem);
 		}
 	}
 
@@ -1058,16 +1188,7 @@ const echo_zincir_halkasi *echo_parca2_gozlem_ekle(echo_parca2_motor *m,
 	m->son_halka_indisi = ekleme_indisi;
 
 	/* 5. Silmesiz ve unutmasız hatırlama / hatırlamama */
-	{
-		const echo_el_olayi *son_har = zincirin_son_hareketini_bul(z);
-		if (son_har == NULL && h->gozlem.eylem_karsilastirma.mevcut &&
-		    h->gozlem.eylem_karsilastirma.eylem.tur != ECHO_EL_BOS) {
-			son_har = &h->gozlem.eylem_karsilastirma.eylem;
-		}
-		echo_hatirlama_sonucu_yoket(&m->son_hatirlama);
-		(void)echo_parca2_hatirla(m, &h->gozlem, son_har,
-					  m->aktif_zincir_indisi, 1, &m->son_hatirlama);
-	}
+	zincir_hareket_baglamini_hatirla(m, m->aktif_zincir_indisi, &h->gozlem);
 
 	if (m->olay_kancasi != NULL) {
 		m->olay_kancasi(m->olay_kancasi_baglami,
@@ -1078,15 +1199,17 @@ const echo_zincir_halkasi *echo_parca2_gozlem_ekle(echo_parca2_motor *m,
 	return &z->halkalar[ekleme_indisi];
 }
 
-int echo_parca2_hatirla(const echo_parca2_motor *m,
-			const echo_algi_paketi *paket,
-			const echo_el_olayi *son_hareket_opsiyonel,
-			size_t haric_zincir_indisi,
-			int haric_zincir_kullan,
-			echo_hatirlama_sonucu *cikti)
+static int hatirla_ic(const echo_parca2_motor *m,
+		      const echo_algi_paketi *paket,
+		      const echo_el_olayi *hareketler,
+		      size_t hareket_sayisi,
+		      size_t haric_zincir_indisi,
+		      int haric_zincir_kullan,
+		      echo_hatirlama_sonucu *cikti)
 {
 	size_t zi;
 	size_t hi;
+	size_t si;
 
 	if (m == NULL || paket == NULL || cikti == NULL) {
 		return -1;
@@ -1103,6 +1226,7 @@ int echo_parca2_hatirla(const echo_parca2_motor *m,
 		echo_el_olayi bulunan_har;
 		int zincirde_degisen_parca_var = 0;
 		int zincirde_hareket_var = 0;
+		double hareket_uyum_orani = 0.0;
 
 		if (haric_zincir_kullan && zi == haric_zincir_indisi) {
 			continue;
@@ -1115,21 +1239,32 @@ int echo_parca2_hatirla(const echo_parca2_motor *m,
 		memset(&aday, 0, sizeof(aday));
 		memset(&bulunan_har, 0, sizeof(bulunan_har));
 
-		/* Önce geçmiş zincirdeki hareket bağlamını ve değişen parça varlığını tara */
+		/* Geçmiş zincirdeki hareket varlığını ve değişen parça varlığını tara */
 		for (hi = 0; hi < z->halka_sayisi; hi++) {
 			const echo_zincir_halkasi *gh = &z->halkalar[hi];
 			if (gh->tur == ECHO_HALKA_HAREKET && gh->hareket_mevcut) {
 				zincirde_hareket_var = 1;
-				if (son_hareket_opsiyonel != NULL &&
-				    hareket_ayni_baglam_mi(&gh->hareket, son_hareket_opsiyonel)) {
-					ortusen_har++;
-					bulunan_har = gh->hareket;
-				}
 			} else if (gh->tur == ECHO_HALKA_GOZLEM && gh->gozlem_mevcut) {
 				if (gh->gozlem.degisen_parca_sayisi > 0) {
 					zincirde_degisen_parca_var = 1;
 				}
 			}
+		}
+
+		/* Sorgu hareket bağlamının geçmiş zincirle doğal örtüşme oranı */
+		if (hareketler != NULL && hareket_sayisi > 0 && zincirde_hareket_var) {
+			for (si = 0; si < hareket_sayisi; si++) {
+				for (hi = 0; hi < z->halka_sayisi; hi++) {
+					const echo_zincir_halkasi *gh = &z->halkalar[hi];
+					if (gh->tur == ECHO_HALKA_HAREKET && gh->hareket_mevcut &&
+					    hareket_ayni_baglam_mi(&gh->hareket, &hareketler[si])) {
+						ortusen_har++;
+						bulunan_har = gh->hareket;
+						break;
+					}
+				}
+			}
+			hareket_uyum_orani = (double)ortusen_har / (double)hareket_sayisi;
 		}
 
 		/* Geçmiş zincirdeki tüm gözlem halkalarını sabit eşiksiz kıyasla */
@@ -1163,14 +1298,14 @@ int echo_parca2_hatirla(const echo_parca2_motor *m,
 					gercek_ortusme = 1;
 				} else if (!zincirde_degisen_parca_var &&
 					   es.genel_sahne_olcusu.icerik_ortustu) {
-					if (son_hareket_opsiyonel == NULL ||
+					if (hareket_sayisi == 0 ||
 					    !zincirde_hareket_var || ortusen_har > 0) {
 						gercek_ortusme = 1;
 					}
 				}
 			} else {
 				if (es.genel_sahne_olcusu.icerik_ortustu) {
-					if (son_hareket_opsiyonel == NULL ||
+					if (hareket_sayisi == 0 ||
 					    !zincirde_hareket_var || ortusen_har > 0) {
 						gercek_ortusme = 1;
 					}
@@ -1182,9 +1317,8 @@ int echo_parca2_hatirla(const echo_parca2_motor *m,
 			}
 
 			/* Ham yakınlık derecesi: uydurma katsayı olmadan eşit bileşen birleşimi */
-			if (son_hareket_opsiyonel != NULL && zincirde_hareket_var) {
-				double har_katki = (ortusen_har > 0) ? 1.0 : 0.0;
-				aday_yakinlik = (es.birlesik_ham_yakinlik + har_katki) / 2.0;
+			if (hareket_sayisi > 0 && zincirde_hareket_var) {
+				aday_yakinlik = (es.birlesik_ham_yakinlik + hareket_uyum_orani) / 2.0;
 			} else {
 				aday_yakinlik = es.birlesik_ham_yakinlik;
 			}
@@ -1224,6 +1358,19 @@ int echo_parca2_hatirla(const echo_parca2_motor *m,
 	}
 
 	return 0;
+}
+
+int echo_parca2_hatirla(const echo_parca2_motor *m,
+			const echo_algi_paketi *paket,
+			const echo_el_olayi *son_hareket_opsiyonel,
+			size_t haric_zincir_indisi,
+			int haric_zincir_kullan,
+			echo_hatirlama_sonucu *cikti)
+{
+	return hatirla_ic(m, paket,
+			  son_hareket_opsiyonel,
+			  (son_hareket_opsiyonel != NULL) ? 1u : 0u,
+			  haric_zincir_indisi, haric_zincir_kullan, cikti);
 }
 
 const echo_zincir_halkasi *echo_parca2_son_halka(const echo_parca2_motor *m)

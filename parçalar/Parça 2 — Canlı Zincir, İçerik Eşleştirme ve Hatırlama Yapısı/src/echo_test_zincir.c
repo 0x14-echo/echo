@@ -231,9 +231,23 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 	}
 
 	/*
-	 * Adım 1.3: Sağ üst tıklamadan 4.125 saniye sonra ekranın ortasında yeni panel
-	 * beliriyor (sabit 300ms / 2sn süre penceresi varsayımı olmadan doğrudan bağlanır!)
+	 * Adım 1.3: Zenginleştirme öncesi geçmiş hareket halkası durumu (henüz 0)
+	 * ve ardından sağ üst tıklamadan 4.125 saniye sonra ekranın ortasında yeni
+	 * panelin belirmesi (sabit süre penceresi olmadan doğrudan bağlanır).
 	 */
+	{
+		size_t onceki_zeng = p2.zincirler[0].halkalar[3].zenginlestirme_sayisi;
+		if (onceki_zeng != 0) {
+			dogrulama_hatasi++;
+		}
+		fprintf(stdout, "Eylem öncesiyle karşılaştırma gelmeden önce Halka #4 zenginleştirme sayısı: %zu\n",
+			onceki_zeng);
+		if (rapor != NULL) {
+			fprintf(rapor, "Eylem öncesiyle karşılaştırma gelmeden önce Halka #4 zenginleştirme sayısı: %zu\n",
+				onceki_zeng);
+		}
+	}
+
 	z_adim = zaman_ekle_ns(&taban_zaman, 4365000000ULL); /* hareketten +4125 ms sonra */
 	pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a_panel, &z_adim);
 	halka = (pkt != NULL) ? echo_parca2_gozlem_ekle(&p2, pkt) : NULL;
@@ -254,7 +268,7 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 
 	/* Çok adımlı tek zincir ve geriye dönük zenginleştirme doğrulaması */
 	if (p2.zincir_sayisi != 1 || p2.zincirler[0].halka_sayisi != 6 ||
-	    p2.zincirler[0].toplam_zenginlestirme < 2) {
+	    p2.zincirler[0].halkalar[3].zenginlestirme_sayisi != 2) {
 		dogrulama_hatasi++;
 	}
 	durum_ve_kopya_yazdir(&p2, rapor);
@@ -268,44 +282,91 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 	}
 
 	/* =========================================================================
-	 * SENARYO 2: Farklı bağlamda ikinci deneyim zinciri (silmesiz büyüme)
+	 * SENARYO 2: Aynı sahnede iki farklı hareketin ayrışması (Evet / Hayır)
+	 * Zincir #1 ilk sahneye (sahne_a) dönmüş durumdayken dışarıdan yeni zincir
+	 * çağrılmadan farklı bir hareket yapılır ve farklı sonuç alınır -> otomatik
+	 * olarak Zincir #2 kurulur, Zincir #1 ile karışmaz.
 	 * ========================================================================= */
-	baslik_yaz("SENARYO 2 — Farklı bağlamda yeni zincir (eski zincir silinmeden ağ büyür)",
+	baslik_yaz("SENARYO 2 — Aynı başlangıç sahnesinde ikinci farklı hareket (Evet / Hayır ayrışması)",
 		   rapor);
 
+	(void)echo_el_satir_ayristir("MOVE_ABS 200 900", &el_olay);
 	z_adim = zaman_ekle_ns(&taban_zaman, 10000000000ULL);
-	if (echo_parca2_yeni_zincir_baslat(&p2, "Yatay şeritli ayrı bağlam", &z_adim) != 0) {
-		goto temizle_hata;
-	}
-	pkt = echo_parca1_kare_degerlendir(&p1, &sahne_b, &z_adim);
-	if (pkt == NULL || echo_parca2_gozlem_ekle(&p2, pkt) == NULL) {
-		goto temizle_hata;
-	}
-
-	(void)echo_el_satir_ayristir("KEY_DOWN 28", &el_olay);
-	z_adim = zaman_ekle_ns(&taban_zaman, 10450000000ULL);
 	(void)echo_parca1_el_olayi_isle(&p1, &el_olay, &z_adim);
 	if (echo_parca2_el_hareketi_ekle(&p2, &el_olay, &z_adim) == NULL) {
 		goto temizle_hata;
 	}
 
-	z_adim = zaman_ekle_ns(&taban_zaman, 11200000000ULL);
+	(void)echo_el_satir_ayristir("BTN_DOWN R", &el_olay);
+	z_adim = zaman_ekle_ns(&taban_zaman, 10050000000ULL);
+	(void)echo_parca1_el_olayi_isle(&p1, &el_olay, &z_adim);
+	if (echo_parca2_el_hareketi_ekle(&p2, &el_olay, &z_adim) == NULL) {
+		goto temizle_hata;
+	}
+
+	z_adim = zaman_ekle_ns(&taban_zaman, 10800000000ULL);
 	pkt = echo_parca1_kare_degerlendir(&p1, &sahne_b_degisim, &z_adim);
 	if (pkt == NULL || echo_parca2_gozlem_ekle(&p2, pkt) == NULL) {
 		goto temizle_hata;
 	}
-	if (p2.zincir_sayisi != 2) {
+	/* Zincir #1 bozulmadan korunmalı ve Zincir #2 otomatik ayrışmış olmalı */
+	if (p2.zincir_sayisi != 2 || p2.zincirler[0].halka_sayisi != 6) {
 		dogrulama_hatasi++;
 	}
 	durum_ve_kopya_yazdir(&p2, rapor);
 
 	/* =========================================================================
-	 * SENARYO 3: Sabit eşiksiz içerik eşleştirme ve bağlam örtüşmesiyle HATIRLAMA
+	 * SENARYO 3: 50 kare sonra gelen tepki (sabit süre penceresi olmadan)
 	 * ========================================================================= */
-	baslik_yaz("SENARYO 3 — Bağlam örtüştüğünde sabit eşiksiz HATIRLAMA (Zincir #1 uyanmalı)",
+	baslik_yaz("SENARYO 3 — 50 kare gecikmeli tepki (sabit bekleme penceresi olmadan hizalama)",
 		   rapor);
 
-	z_adim = zaman_ekle_ns(&taban_zaman, 20000000000ULL);
+	{
+		int kare_no;
+		z_adim = zaman_ekle_ns(&taban_zaman, 15000000000ULL);
+		if (echo_parca2_yeni_zincir_baslat(&p2, "50 kare sonra tepki veren sahne", &z_adim) != 0) {
+			goto temizle_hata;
+		}
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_b, &z_adim);
+		if (pkt == NULL || echo_parca2_gozlem_ekle(&p2, pkt) == NULL) {
+			goto temizle_hata;
+		}
+
+		(void)echo_el_satir_ayristir("KEY_DOWN 28", &el_olay);
+		z_adim = zaman_ekle_ns(&taban_zaman, 15100000000ULL);
+		(void)echo_parca1_el_olayi_isle(&p1, &el_olay, &z_adim);
+		if (echo_parca2_el_hareketi_ekle(&p2, &el_olay, &z_adim) == NULL) {
+			goto temizle_hata;
+		}
+
+		/* 49 durgun kare geçsin */
+		for (kare_no = 1; kare_no <= 49; kare_no++) {
+			z_adim = zaman_ekle_ns(&taban_zaman,
+				15100000000ULL + (uint64_t)kare_no * 170000000ULL);
+			pkt = echo_parca1_kare_degerlendir(&p1, &sahne_b, &z_adim);
+			if (pkt == NULL || echo_parca2_gozlem_ekle(&p2, pkt) == NULL) {
+				goto temizle_hata;
+			}
+		}
+
+		/* 50. karede (+8.5 sn sonra) değişim belirsin */
+		z_adim = zaman_ekle_ns(&taban_zaman, 15100000000ULL + 8500000000ULL);
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_b_degisim, &z_adim);
+		halka = (pkt != NULL) ? echo_parca2_gozlem_ekle(&p2, pkt) : NULL;
+		if (halka == NULL || !halka->ilgili_hareket_var ||
+		    halka->son_hareketten_gecen_ns != 8500000000ULL) {
+			dogrulama_hatasi++;
+		}
+		durum_ve_kopya_yazdir(&p2, rapor);
+	}
+
+	/* =========================================================================
+	 * SENARYO 4: Sabit eşiksiz içerik eşleştirme ve bağlam örtüşmesiyle HATIRLAMA
+	 * ========================================================================= */
+	baslik_yaz("SENARYO 4 — Bağlam örtüştüğünde sabit eşiksiz HATIRLAMA (Zincir #1 ilk sırada uyanmalı)",
+		   rapor);
+
+	z_adim = zaman_ekle_ns(&taban_zaman, 30000000000ULL);
 	if (echo_parca2_yeni_zincir_baslat(&p2, "Yeniden karşılaşılan ilk bağlam", &z_adim) != 0) {
 		goto temizle_hata;
 	}
@@ -315,13 +376,13 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 	}
 
 	(void)echo_el_satir_ayristir("BTN_UP L", &el_olay);
-	z_adim = zaman_ekle_ns(&taban_zaman, 20300000000ULL);
+	z_adim = zaman_ekle_ns(&taban_zaman, 30300000000ULL);
 	(void)echo_parca1_el_olayi_isle(&p1, &el_olay, &z_adim);
 	if (echo_parca2_el_hareketi_ekle(&p2, &el_olay, &z_adim) == NULL) {
 		goto temizle_hata;
 	}
 
-	z_adim = zaman_ekle_ns(&taban_zaman, 21100000000ULL);
+	z_adim = zaman_ekle_ns(&taban_zaman, 31100000000ULL);
 	pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a_panel, &z_adim);
 	halka = (pkt != NULL) ? echo_parca2_gozlem_ekle(&p2, pkt) : NULL;
 	if (halka == NULL) {
@@ -336,12 +397,12 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 	durum_ve_kopya_yazdir(&p2, rapor);
 
 	/* =========================================================================
-	 * SENARYO 4: Farklı bağlamda HATIRLAMAMA (zorla eşleştirme yapmama)
+	 * SENARYO 5: Farklı bağlamda HATIRLAMAMA ve sıfır silme
 	 * ========================================================================= */
-	baslik_yaz("SENARYO 4 — Farklı bağlamda HATIRLAMAMA (zorla eşleştirme yapılmaz, kayıt silinmez)",
+	baslik_yaz("SENARYO 5 — Farklı bağlamda HATIRLAMAMA (zorla eşleştirme yapılmaz, kayıt silinmez)",
 		   rapor);
 
-	z_adim = zaman_ekle_ns(&taban_zaman, 30000000000ULL);
+	z_adim = zaman_ekle_ns(&taban_zaman, 40000000000ULL);
 	if (echo_parca2_yeni_zincir_baslat(&p2, "Tamamen yabancı düz yüzey bağlamı", &z_adim) != 0) {
 		goto temizle_hata;
 	}
@@ -351,13 +412,13 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 		goto temizle_hata;
 	}
 
-	z_adim = zaman_ekle_ns(&taban_zaman, 30500000000ULL);
+	z_adim = zaman_ekle_ns(&taban_zaman, 40500000000ULL);
 	pkt = echo_parca1_kare_degerlendir(&p1, &sahne_yabanci, &z_adim);
 	if (pkt == NULL || echo_parca2_gozlem_ekle(&p2, pkt) == NULL) {
 		goto temizle_hata;
 	}
-	/* Farklı bağlamda uyanan zincir sayısı 0 olmalı ve önceki 3 zincir eksiksiz korunmalı */
-	if (p2.son_hatirlama.uyanan_sayisi != 0 || p2.zincir_sayisi != 4) {
+	/* Farklı bağlamda uyanan zincir sayısı 0 olmalı ve önceki 4 zincir eksiksiz korunmalı */
+	if (p2.son_hatirlama.uyanan_sayisi != 0 || p2.zincir_sayisi != 5) {
 		dogrulama_hatasi++;
 	}
 	durum_ve_kopya_yazdir(&p2, rapor);

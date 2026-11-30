@@ -450,7 +450,7 @@ static void ornek_olay_kancasi(void *baglam,
 	(*sayac)++;
 }
 
-/* Budamasız dinamik büyüme (maxlen yok), açık uçlu serbest mod ve Türkçe çıktı denetimi */
+/* Budamasız dinamik büyüme, açık uçlu serbest mod ve Türkçe çıktı denetimi */
 static void test_budamasiz_buyume_serbest_mod_ve_turkce_cikti(void)
 {
 	echo_parca1_motor p1;
@@ -502,12 +502,263 @@ static void test_budamasiz_buyume_serbest_mod_ve_turkce_cikti(void)
 	assert(strstr(metin, "Son halka olayı:") != NULL);
 	assert(strstr(metin, "Serbest mod") != NULL);
 
-	/* Yasaklı ifadeler kullanıcı çıktısında kesinlikle bulunmamalı */
-	assert(strstr(metin, "snapshot_id") == NULL);
+	/* Kullanıcıya görünen çıktıda yasaklı ifade veya alt çizgili alan bulunmamalı */
+	assert(strchr(metin, '_') == NULL);
 	assert(strstr(metin, "öğrendi") == NULL);
 	assert(strstr(metin, "başarısız") == NULL);
-	assert(strstr(metin, "reward") == NULL);
 	assert(strstr(metin, "00Z") == NULL);
+
+	echo_kare_yoket(&k);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
+/* Kriter 1: Hareketten 1 kare sonra da 50 kare sonra da tepkinin kaçırılmaması */
+static void test_bir_kare_ve_elli_kare_sonra_tepki(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare taban_kare;
+	echo_kare tepki_kare;
+	echo_el_olayi el;
+	echo_zaman taban = echo_zaman_simdi();
+	const echo_algi_paketi *pkt;
+	const echo_zincir_halkasi *h_bir_kare;
+	const echo_zincir_halkasi *h_elli_kare;
+	int kare_no;
+
+	assert(echo_parca1_baslat(&p1, 160, 120, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&taban_kare, 160, 120) == 0);
+	assert(echo_kare_olustur(&tepki_kare, 160, 120) == 0);
+
+	dikdortgen_boya(&taban_kare, 0, 0, 160, 120, 30, 32, 36);
+	dama_ciz(&taban_kare, 12, 12, 40, 40, 8);
+	assert(echo_kare_kopyala(&tepki_kare, &taban_kare) == 0);
+	dama_ciz(&tepki_kare, 84, 48, 40, 40, 8);
+	assert(echo_el_satir_ayristir("BTN_DOWN L", &el) == 1);
+
+	/* Deneme A: Hareketten hemen 1 kare sonra (+16 ms) tepki */
+	{
+		echo_zaman z0 = zaman_yap(taban.makine_ns, 0ULL);
+		echo_zaman z_el = zaman_yap(taban.makine_ns, 10000000ULL);
+		echo_zaman z_t1 = zaman_yap(taban.makine_ns, 26000000ULL); /* +16 ms */
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &taban_kare, &z0);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &el, &z_el) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &el, &z_el) != NULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &tepki_kare, &z_t1);
+		h_bir_kare = echo_parca2_gozlem_ekle(&p2, pkt);
+		assert(h_bir_kare != NULL);
+		assert(h_bir_kare->ilgili_hareket_var == 1);
+		assert(h_bir_kare->son_hareketten_gecen_ns == 16000000ULL);
+		assert(p2.zincirler[0].halkalar[1].zenginlestirme_sayisi == 1);
+	}
+
+	/* Deneme B: Hareketten sonra 49 durgun kare geçip 50. karede (+8.5 sn) tepki */
+	{
+		echo_zaman z_bas = zaman_yap(taban.makine_ns, 1000000000ULL);
+		echo_zaman z_el = zaman_yap(taban.makine_ns, 1100000000ULL);
+
+		assert(echo_parca2_yeni_zincir_baslat(&p2, "50 kare gecikmeli tepki", &z_bas) == 0);
+		pkt = echo_parca1_kare_degerlendir(&p1, &taban_kare, &z_bas);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &el, &z_el) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &el, &z_el) != NULL);
+
+		for (kare_no = 1; kare_no <= 49; kare_no++) {
+			echo_zaman z_ara = zaman_yap(taban.makine_ns,
+				1100000000ULL + (uint64_t)kare_no * 170000000ULL);
+			pkt = echo_parca1_kare_degerlendir(&p1, &taban_kare, &z_ara);
+			assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		}
+
+		/* 50. karede gerçek görsel değişim gelir (+8.5 sn = 8500000000 ns sonra) */
+		{
+			echo_zaman z_50 = zaman_yap(taban.makine_ns, 1100000000ULL + 8500000000ULL);
+			pkt = echo_parca1_kare_degerlendir(&p1, &tepki_kare, &z_50);
+			h_elli_kare = echo_parca2_gozlem_ekle(&p2, pkt);
+			assert(h_elli_kare != NULL);
+			assert(h_elli_kare->ilgili_hareket_var == 1);
+			assert(h_elli_kare->son_hareketten_gecen_ns == 8500000000ULL);
+			assert(p2.zincir_sayisi == 2);
+			assert(p2.zincirler[1].halka_sayisi == 52);
+			assert(p2.zincirler[1].halkalar[1].zenginlestirme_sayisi == 50);
+			assert(p2.zincirler[1].halkalar[1].zenginlestirmeler[49].eylemden_gecen_ns == 8500000000ULL);
+			assert(p2.zincirler[1].halkalar[1].zenginlestirmeler[49].ilk_sahneye_gore_fark.yeni_beliren_yapi > 0);
+		}
+	}
+
+	echo_kare_yoket(&taban_kare);
+	echo_kare_yoket(&tepki_kare);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
+/* Kriter 2: Aynı başlangıç sahnesinde iki farklı hareketin ayrışması (Evet / Hayır) */
+static void test_ayni_sahnede_evet_hayir_ayrismasi(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare s0;
+	echo_kare s_evet;
+	echo_kare s_hayir;
+	echo_el_olayi evet_konum;
+	echo_el_olayi hayir_konum;
+	echo_el_olayi sol_tik;
+	echo_zaman taban = echo_zaman_simdi();
+	const echo_algi_paketi *pkt;
+
+	assert(echo_parca1_baslat(&p1, 240, 160, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&s0, 240, 160) == 0);
+	assert(echo_kare_olustur(&s_evet, 240, 160) == 0);
+	assert(echo_kare_olustur(&s_hayir, 240, 160) == 0);
+
+	/* Ortak başlangıç sahnesi: Evet (sol) ve Hayır (sağ) diyalog çerçevesi */
+	dikdortgen_boya(&s0, 0, 0, 240, 160, 28, 32, 38);
+	dama_ciz(&s0, 16, 16, 48, 32, 8);
+
+	/* Evet sonucu: sol alt bölgede dama dokulu onay kutusu */
+	assert(echo_kare_kopyala(&s_evet, &s0) == 0);
+	dama_ciz(&s_evet, 24, 88, 64, 48, 8);
+
+	/* Hayır sonucu: sağ alt bölgede yatay şeritli iptal uyarısı */
+	assert(echo_kare_kopyala(&s_hayir, &s0) == 0);
+	yatay_serit_ciz(&s_hayir, 140, 88, 64, 48, 6);
+
+	assert(echo_el_satir_ayristir("MOVE_ABS 50 100", &evet_konum) == 1);
+	assert(echo_el_satir_ayristir("MOVE_ABS 180 100", &hayir_konum) == 1);
+	assert(echo_el_satir_ayristir("BTN_DOWN L", &sol_tik) == 1);
+
+	/* 1. Dal (Evet): S0 -> MOVE_ABS 50 100 -> BTN_DOWN L -> S_evet -> S0'a dönüş */
+	{
+		echo_zaman z0 = zaman_yap(taban.makine_ns, 0ULL);
+		echo_zaman z1 = zaman_yap(taban.makine_ns, 100000000ULL);
+		echo_zaman z2 = zaman_yap(taban.makine_ns, 140000000ULL);
+		echo_zaman z3 = zaman_yap(taban.makine_ns, 420000000ULL);
+		echo_zaman z4 = zaman_yap(taban.makine_ns, 900000000ULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &s0, &z0);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+		assert(echo_parca1_el_olayi_isle(&p1, &evet_konum, &z1) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &evet_konum, &z1) != NULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &sol_tik, &z2) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z2) != NULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &s_evet, &z3);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &s0, &z4);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+	}
+	assert(p2.zincir_sayisi == 1);
+
+	/*
+	 * 2. Dal (Hayır): Dışarıdan yeni zincir çağrılmadan aynı S0 sahnesinde
+	 * farklı hareket (MOVE_ABS 180 100 + BTN_DOWN L) -> S_hayir!
+	 * Otomatik olarak Zincir #2 olarak ayrışmalı, Zincir #1 ile karışmamalı.
+	 */
+	{
+		echo_zaman z5 = zaman_yap(taban.makine_ns, 1200000000ULL);
+		echo_zaman z6 = zaman_yap(taban.makine_ns, 1250000000ULL);
+		echo_zaman z7 = zaman_yap(taban.makine_ns, 1600000000ULL);
+
+		assert(echo_parca1_el_olayi_isle(&p1, &hayir_konum, &z5) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &hayir_konum, &z5) != NULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &sol_tik, &z6) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z6) != NULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &s_hayir, &z7);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+	}
+
+	/* İki ayrı zincir kurulmuş ve hareketler birbirine karışmamış olmalı */
+	assert(p2.zincir_sayisi == 2);
+	assert(p2.zincirler[0].halkalar[1].hareket.a == 50);
+	assert(p2.zincirler[1].halkalar[1].hareket.a == 180);
+
+	/* Aynı S0'da tekrar Evet hareketi geldiğinde Zincir #1 (Evet) en üstte uyanmalı */
+	{
+		echo_zaman z8 = zaman_yap(taban.makine_ns, 2000000000ULL);
+		echo_zaman z9 = zaman_yap(taban.makine_ns, 2050000000ULL);
+		echo_zaman z10 = zaman_yap(taban.makine_ns, 2100000000ULL);
+
+		assert(echo_parca2_yeni_zincir_baslat(&p2, "Evet hatırlama sorgusu", &z8) == 0);
+		pkt = echo_parca1_kare_degerlendir(&p1, &s0, &z8);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &evet_konum, &z9) != NULL);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z10) != NULL);
+
+		assert(p2.son_hatirlama.uyanan_sayisi >= 1);
+		assert(p2.son_hatirlama.uyananlar[0].zincir_no == 1ULL);
+	}
+
+	/* Aynı S0'da tekrar Hayır hareketi geldiğinde Zincir #2 (Hayır) en üstte uyanmalı */
+	{
+		echo_zaman z11 = zaman_yap(taban.makine_ns, 3000000000ULL);
+		echo_zaman z12 = zaman_yap(taban.makine_ns, 3050000000ULL);
+		echo_zaman z13 = zaman_yap(taban.makine_ns, 3100000000ULL);
+
+		assert(echo_parca2_yeni_zincir_baslat(&p2, "Hayır hatırlama sorgusu", &z11) == 0);
+		pkt = echo_parca1_kare_degerlendir(&p1, &s0, &z11);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &hayir_konum, &z12) != NULL);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z13) != NULL);
+
+		assert(p2.son_hatirlama.uyanan_sayisi >= 1);
+		assert(p2.son_hatirlama.uyananlar[0].zincir_no == 2ULL);
+	}
+
+	echo_kare_yoket(&s0);
+	echo_kare_yoket(&s_evet);
+	echo_kare_yoket(&s_hayir);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
+/* Kriter 5 (sıfır silme): Çok sayıda zincir ve halka eklenince hiçbir eski kayıt silinmez */
+static void test_coklu_zincir_sifir_silme(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare k;
+	echo_el_olayi el;
+	echo_zaman taban = echo_zaman_simdi();
+	int zi;
+	int hi;
+	uint64_t sayac = 0ULL;
+
+	assert(echo_parca1_baslat(&p1, 64, 64, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&k, 64, 64) == 0);
+	dikdortgen_boya(&k, 0, 0, 64, 64, 30, 34, 38);
+	dama_ciz(&k, 8, 8, 32, 32, 8);
+	assert(echo_el_satir_ayristir("KEY_DOWN 30", &el) == 1);
+
+	/* 12 ayrı zincir, her birinde 20 halka = 240 halka */
+	for (zi = 0; zi < 12; zi++) {
+		echo_zaman zb = zaman_yap(taban.makine_ns, sayac * 1000000ULL);
+		assert(echo_parca2_yeni_zincir_baslat(&p2, "Sıfır silme testi zinciri", &zb) == 0);
+		for (hi = 0; hi < 10; hi++) {
+			echo_zaman zg = zaman_yap(taban.makine_ns, (sayac++) * 1000000ULL);
+			echo_zaman ze = zaman_yap(taban.makine_ns, (sayac++) * 1000000ULL);
+			const echo_algi_paketi *pkt = echo_parca1_kare_degerlendir(&p1, &k, &zg);
+			assert(pkt != NULL);
+			assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+			assert(echo_parca2_el_hareketi_ekle(&p2, &el, &ze) != NULL);
+		}
+	}
+
+	assert(p2.zincir_sayisi == 12);
+	assert(p2.zaman_cizgisi_sayisi == 240);
+	assert(p2.zincirler[0].zincir_no == 1ULL);
+	assert(p2.zincirler[0].halka_sayisi == 20);
+	assert(p2.zincirler[11].zincir_no == 12ULL);
+	assert(p2.zincirler[11].halka_sayisi == 20);
 
 	echo_kare_yoket(&k);
 	echo_parca2_yoket(&p2);
@@ -517,10 +768,21 @@ static void test_budamasiz_buyume_serbest_mod_ve_turkce_cikti(void)
 int main(void)
 {
 	test_zaman_hizalama_ve_sira_disi_varis();
+	printf("  [GEÇTİ] Kriter 1a: Ayrı akışların Makine zamanı ile kronolojik ve sıra dışı hizalanması\n");
+	test_bir_kare_ve_elli_kare_sonra_tepki();
+	printf("  [GEÇTİ] Kriter 1b: 1 kare (+16 ms) ve 50 kare (+8.5 sn) gecikmeli tepki doğrulaması\n");
+	test_ayni_sahnede_evet_hayir_ayrismasi();
+	printf("  [GEÇTİ] Kriter 2 : Aynı sahnede iki farklı hareketin ayrışması (Evet / Hayır testi)\n");
 	test_sabit_esiksiz_icerik_eslestirme();
+	printf("  [GEÇTİ] Kriter 2b: Sabit eşiksiz içerik eşleştirme (kesmesiz tüm geçmiş halkalar)\n");
 	test_cok_adimli_zincir_ve_geriye_donuk_zenginlestirme();
+	printf("  [GEÇTİ] Kriter 3-4: 1920x1200 çok adımlı zincir (köşe tık -> ortada değişim -> kaybolma) ve geriye dönük zenginleştirme\n");
 	test_silmesiz_hatirlama_ve_hatirlamama();
+	printf("  [GEÇTİ] Kriter 5a: Silmesiz hatırlama (1. sırada uyanma) ve yabancı sahnede hatırlamama\n");
+	test_coklu_zincir_sifir_silme();
+	printf("  [GEÇTİ] Kriter 5b: Çoklu zincir/halka (12 zincir, 240 halka) sıfır silme doğrulaması\n");
 	test_budamasiz_buyume_serbest_mod_ve_turkce_cikti();
+	printf("  [GEÇTİ] Kriter 6 : Açık uçlu serbest mod, budamasız büyüme ve arı Türkçe çıktı denetimi\n");
 	printf("echo Parça 2: tüm ASan/UBSan doğrulama testleri başarıyla geçti.\n");
 	return 0;
 }
