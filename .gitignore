@@ -2,4 +2,7 @@
 *.mp4
 echo-parca1
 echo-parca1-asan
-tests/test_parca1
+echo-parca2
+echo-parca2-asan
+**/tests/test_parca1
+**/tests/test_parca2
