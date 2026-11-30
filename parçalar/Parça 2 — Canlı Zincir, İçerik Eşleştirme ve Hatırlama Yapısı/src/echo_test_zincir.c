@@ -1,16 +1,21 @@
 /*
- * echo_test_zincir.c — Parça 2 canlı gerçek ekran doğrulama modu (--test-zincir).
+ * echo_test_zincir.c — Parça 2 canlı biyolojik doğrulama modu (--test-zincir).
  *
- * Gerçek 1920x1200 X11 ekranında:
- *   - MIT-SHM (XShmGetImage) + XFixesGetCursorImage ile tam çözünürlüklü canlı ekran yakalama
- *   - XInput2 (XI_RawButtonPress / XI_RawButtonRelease / XI_RawKeyPress / XI_RawKeyRelease)
- *     veya gerçek El -> Sinaps -> Parça 2 FIFO kanalı (--el-kanal) ile ayrı ham hareket akışı
- *   - Parça 1 (echo_parca1_motor) -> Parça 2 (echo_parca2_motor) canlı entegrasyonu
- *   - Ekranda her zaman üstte (Always-On-Top) canlı Türkçe Cairo/X11 penceresi:
- *     Canlı zincir ağı, Son halka olayı, Şu an uyanan zincirler, geriye dönük zenginleştirme
- *   - Zaman damgalı Türkçe bölüm işaretli H.264 MP4 video kaydı (parca2_test_zincir.mp4)
- *   - İsteğe bağlı --canli-senaryo ile ekranda gerçek X11 etkileşim tahtası üzerinde
- *     canlı doğrulama oturumu
+ * Sıfır bypass — gerçek 0x14 ekosistemi akışı:
+ *   - Görsel akış : Göz -> Sinaps -> ML (echo: Parça 1 -> Parça 2)
+ *                   Yalnızca gerçek `goz` akışından (--goz-kanal veya standart
+ *                   girdi) gelen "[X, Y, R, G, B]" pikselleri işlenir.
+ *                   Göz organı atlanarak doğrudan ekran yakalaması yapılmaz.
+ *   - Hareket akışı: El -> Sinaps -> ML (echo)
+ *                   Yalnızca ayrı gerçek zamanlı `pthread` iş parçacığında
+ *                   --el-kanal üzerinden gelen ham hareket komutları (MOVE_ABS,
+ *                   MOVE_REL, BTN_DOWN, BTN_UP, KEY_DOWN, KEY_UP) olay anında
+ *                   Makine zamanı ile damgalanarak sınırsız dinamik kuyruğa
+ *                   alınır; el veya sinaps organları atlanmaz.
+ *   - Canlı pencere ve MP4 kaydı: Doğrudan Parça 1'in `goz` organından topladığı
+ *     gerçek piksel belleğini (p1.aktif_kare) ve Parça 2'nin canlı zincir/hatırlama
+ *     durumunu tek bellek-içi Cairo yüzeyinden hem Always-On-Top X11 penceresine
+ *     hem de zaman damgalı Türkçe bölüm işaretli H.264 MP4 dosyasına aktarır.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -19,9 +24,6 @@
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
-#include <X11/extensions/XInput2.h>
-#include <X11/extensions/XShm.h>
-#include <X11/extensions/Xfixes.h>
 #include <X11/keysym.h>
 #include <cairo/cairo-xlib.h>
 #include <cairo/cairo.h>
@@ -34,21 +36,30 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ipc.h>
-#include <sys/shm.h>
 #include <time.h>
 #include <unistd.h>
 
-static volatile sig_atomic_t g_zincir_durdur = 0;
+static atomic_int g_zincir_durdur = 0;
 
 static void zincir_sinyal_yakala(int sig)
 {
 	(void)sig;
-	g_zincir_durdur = 1;
+	atomic_store(&g_zincir_durdur, 1);
+}
+
+static void kisa_bekle_ms(long ms)
+{
+	struct timespec ts;
+	ts.tv_sec = ms / 1000L;
+	ts.tv_nsec = (ms % 1000L) * 1000000L;
+	nanosleep(&ts, NULL);
 }
 
 /* ------------------------------------------- MP4 bölüm işaretleri ve kayıt */
@@ -170,7 +181,7 @@ static int video_ac(video_kayit *vk, const char *dosya_yolu, int32_t w, int32_t 
 	}
 	(void)av_opt_set(vk->codec_ctx->priv_data, "preset", "ultrafast", 0);
 	(void)av_opt_set(vk->codec_ctx->priv_data, "tune", "zerolatency", 0);
-	(void)av_opt_set(vk->codec_ctx->priv_data, "crf", "24", 0);
+	(void)av_opt_set(vk->codec_ctx->priv_data, "crf", "20", 0);
 
 	if (avcodec_open2(vk->codec_ctx, codec, NULL) < 0) {
 		return -1;
@@ -280,279 +291,7 @@ static void video_kapat(video_kayit *vk, const bolum_listesi *bl, int64_t son_ms
 	memset(vk, 0, sizeof(*vk));
 }
 
-/* ------------------------------------------- hızlı MIT-SHM + XFixes yakalama */
-
-typedef struct x11_yakalayici {
-	int shm_etkin;
-	XImage *shm_img;
-	XShmSegmentInfo shm_info;
-	int xfixes_etkin;
-	int32_t w;
-	int32_t h;
-} x11_yakalayici;
-
-static void x11_yakalayici_baslat(Display *dpy, x11_yakalayici *yk, int32_t w, int32_t h)
-{
-	int ev_base = 0;
-	int err_base = 0;
-
-	memset(yk, 0, sizeof(*yk));
-	yk->w = w;
-	yk->h = h;
-	yk->shm_info.shmid = -1;
-
-	if (XFixesQueryExtension(dpy, &ev_base, &err_base)) {
-		yk->xfixes_etkin = 1;
-	}
-	if (XShmQueryExtension(dpy)) {
-		int screen = DefaultScreen(dpy);
-		yk->shm_img = XShmCreateImage(dpy, DefaultVisual(dpy, screen),
-					      (unsigned int)DefaultDepth(dpy, screen),
-					      ZPixmap, NULL, &yk->shm_info,
-					      (unsigned int)w, (unsigned int)h);
-		if (yk->shm_img != NULL) {
-			size_t bayt = (size_t)yk->shm_img->bytes_per_line * (size_t)yk->shm_img->height;
-			yk->shm_info.shmid = shmget(IPC_PRIVATE, bayt, IPC_CREAT | 0600);
-			if (yk->shm_info.shmid >= 0) {
-				yk->shm_info.shmaddr = (char *)shmat(yk->shm_info.shmid, NULL, 0);
-				if (yk->shm_info.shmaddr != (char *)-1) {
-					yk->shm_img->data = yk->shm_info.shmaddr;
-					yk->shm_info.readOnly = False;
-					if (XShmAttach(dpy, &yk->shm_info)) {
-						XSync(dpy, False);
-						yk->shm_etkin = 1;
-						return;
-					}
-					shmdt(yk->shm_info.shmaddr);
-				}
-				shmctl(yk->shm_info.shmid, IPC_RMID, NULL);
-				yk->shm_info.shmid = -1;
-			}
-			XDestroyImage(yk->shm_img);
-			yk->shm_img = NULL;
-		}
-	}
-}
-
-static void x11_yakalayici_kapat(Display *dpy, x11_yakalayici *yk)
-{
-	if (yk->shm_etkin) {
-		XShmDetach(dpy, &yk->shm_info);
-		XSync(dpy, False);
-		if (yk->shm_img != NULL) {
-			yk->shm_img->data = NULL;
-			XDestroyImage(yk->shm_img);
-		}
-		if (yk->shm_info.shmaddr != NULL && yk->shm_info.shmaddr != (char *)-1) {
-			shmdt(yk->shm_info.shmaddr);
-		}
-		if (yk->shm_info.shmid >= 0) {
-			shmctl(yk->shm_info.shmid, IPC_RMID, NULL);
-		}
-	}
-	memset(yk, 0, sizeof(*yk));
-}
-
-static void x11_imlec_harmanla(Display *dpy, const x11_yakalayici *yk,
-			       echo_kare *rgb_kare, uint8_t *bgra_tampon)
-{
-	XFixesCursorImage *cur;
-	int32_t cx0;
-	int32_t cy0;
-	int32_t iy;
-	int32_t ix;
-
-	if (!yk->xfixes_etkin) {
-		return;
-	}
-	cur = XFixesGetCursorImage(dpy);
-	if (cur == NULL || cur->pixels == NULL) {
-		return;
-	}
-	cx0 = (int32_t)cur->x - (int32_t)cur->xhot;
-	cy0 = (int32_t)cur->y - (int32_t)cur->yhot;
-
-	for (iy = 0; iy < (int32_t)cur->height; iy++) {
-		int32_t sy = cy0 + iy;
-		if (sy < 0 || sy >= yk->h) continue;
-		for (ix = 0; ix < (int32_t)cur->width; ix++) {
-			int32_t sx = cx0 + ix;
-			uint32_t argb;
-			uint32_t a;
-			uint32_t sr;
-			uint32_t sg;
-			uint32_t sb;
-			size_t rgb_idx;
-			size_t bgra_idx;
-
-			if (sx < 0 || sx >= yk->w) continue;
-			argb = (uint32_t)cur->pixels[(size_t)iy * (size_t)cur->width + (size_t)ix];
-			a = (argb >> 24) & 0xffu;
-			if (a == 0u) continue;
-			sr = (argb >> 16) & 0xffu;
-			sg = (argb >> 8) & 0xffu;
-			sb = argb & 0xffu;
-
-			rgb_idx = ((size_t)sy * (size_t)yk->w + (size_t)sx) * 3u;
-			bgra_idx = ((size_t)sy * (size_t)yk->w + (size_t)sx) * 4u;
-			if (a == 255u) {
-				rgb_kare->piksel[rgb_idx + 0u] = (uint8_t)sr;
-				rgb_kare->piksel[rgb_idx + 1u] = (uint8_t)sg;
-				rgb_kare->piksel[rgb_idx + 2u] = (uint8_t)sb;
-				bgra_tampon[bgra_idx + 0u] = (uint8_t)sb;
-				bgra_tampon[bgra_idx + 1u] = (uint8_t)sg;
-				bgra_tampon[bgra_idx + 2u] = (uint8_t)sr;
-				bgra_tampon[bgra_idx + 3u] = 255u;
-			} else {
-				uint32_t inv = 255u - a;
-				uint32_t nr = sr + ((uint32_t)rgb_kare->piksel[rgb_idx + 0u] * inv) / 255u;
-				uint32_t ng = sg + ((uint32_t)rgb_kare->piksel[rgb_idx + 1u] * inv) / 255u;
-				uint32_t nb = sb + ((uint32_t)rgb_kare->piksel[rgb_idx + 2u] * inv) / 255u;
-				if (nr > 255u) nr = 255u;
-				if (ng > 255u) ng = 255u;
-				if (nb > 255u) nb = 255u;
-				rgb_kare->piksel[rgb_idx + 0u] = (uint8_t)nr;
-				rgb_kare->piksel[rgb_idx + 1u] = (uint8_t)ng;
-				rgb_kare->piksel[rgb_idx + 2u] = (uint8_t)nb;
-				bgra_tampon[bgra_idx + 0u] = (uint8_t)nb;
-				bgra_tampon[bgra_idx + 1u] = (uint8_t)ng;
-				bgra_tampon[bgra_idx + 2u] = (uint8_t)nr;
-				bgra_tampon[bgra_idx + 3u] = 255u;
-			}
-		}
-	}
-	XFree(cur);
-}
-
-static int x11_kare_yakala(Display *dpy, Window root, const x11_yakalayici *yk,
-			   echo_kare *rgb_kare, uint8_t *bgra_tampon)
-{
-	XImage *img = NULL;
-	int kendi_img = 0;
-	int32_t y;
-	int32_t x;
-
-	if (yk->shm_etkin && yk->shm_img != NULL) {
-		if (XShmGetImage(dpy, root, yk->shm_img, 0, 0, AllPlanes)) {
-			img = yk->shm_img;
-		}
-	}
-	if (img == NULL) {
-		img = XGetImage(dpy, root, 0, 0, (unsigned int)yk->w, (unsigned int)yk->h,
-				AllPlanes, ZPixmap);
-		if (img == NULL) {
-			return -1;
-		}
-		kendi_img = 1;
-	}
-
-	if (img->bits_per_pixel == 32 &&
-	    img->red_mask == 0xff0000UL &&
-	    img->green_mask == 0x00ff00UL &&
-	    img->blue_mask == 0x0000ffUL) {
-		for (y = 0; y < yk->h; y++) {
-			const uint32_t *src = (const uint32_t *)(const void *)(img->data + (size_t)y * (size_t)img->bytes_per_line);
-			uint8_t *rgb_satir = rgb_kare->piksel + (size_t)y * (size_t)yk->w * 3u;
-			uint8_t *bgra_satir = bgra_tampon + (size_t)y * (size_t)yk->w * 4u;
-			memcpy(bgra_satir, src, (size_t)yk->w * 4u);
-			for (x = 0; x < yk->w; x++) {
-				uint32_t px = src[x];
-				rgb_satir[(size_t)x * 3u + 0u] = (uint8_t)((px >> 16) & 0xffu);
-				rgb_satir[(size_t)x * 3u + 1u] = (uint8_t)((px >> 8) & 0xffu);
-				rgb_satir[(size_t)x * 3u + 2u] = (uint8_t)(px & 0xffu);
-				bgra_satir[(size_t)x * 4u + 3u] = 255u;
-			}
-		}
-	} else {
-		for (y = 0; y < yk->h; y++) {
-			uint8_t *rgb_satir = rgb_kare->piksel + (size_t)y * (size_t)yk->w * 3u;
-			uint8_t *bgra_satir = bgra_tampon + (size_t)y * (size_t)yk->w * 4u;
-			for (x = 0; x < yk->w; x++) {
-				unsigned long px = XGetPixel(img, x, y);
-				uint8_t r = (uint8_t)((px & img->red_mask) >> 16);
-				uint8_t g = (uint8_t)((px & img->green_mask) >> 8);
-				uint8_t b = (uint8_t)(px & img->blue_mask);
-				rgb_satir[(size_t)x * 3u + 0u] = r;
-				rgb_satir[(size_t)x * 3u + 1u] = g;
-				rgb_satir[(size_t)x * 3u + 2u] = b;
-				bgra_satir[(size_t)x * 4u + 0u] = b;
-				bgra_satir[(size_t)x * 4u + 1u] = g;
-				bgra_satir[(size_t)x * 4u + 2u] = r;
-				bgra_satir[(size_t)x * 4u + 3u] = 255u;
-			}
-		}
-	}
-
-	if (kendi_img) {
-		XDestroyImage(img);
-	}
-	x11_imlec_harmanla(dpy, yk, rgb_kare, bgra_tampon);
-	return 0;
-}
-
-/*
- * Kendi Parça 2 canlı gözlem penceresinin ekranda kapladığı dikdörtgeni
- * algı tamponunda nötrleştirir; böylece pencerenin kendi yazı güncellemeleri
- * sahte ekran değişimi oluşturmaz, geri kalan tüm gerçek ekran %100 saf kalır.
- */
-static void kendi_pencereyi_maskele(Display *dpy, Window root, Window pencere,
-				    echo_kare *kare, int32_t *out_x, int32_t *out_y,
-				    int32_t *out_w, int32_t *out_h)
-{
-	Window kok_don;
-	Window cocuk;
-	int rx = 0;
-	int ry = 0;
-	unsigned int gw = 0;
-	unsigned int gh = 0;
-	unsigned int bw = 0;
-	unsigned int depth = 0;
-	int wx = 0;
-	int wy = 0;
-	int32_t x0;
-	int32_t y0;
-	int32_t x1;
-	int32_t y1;
-	int32_t y;
-	int32_t x;
-
-	if (pencere == 0) {
-		return;
-	}
-	if (!XGetGeometry(dpy, pencere, &kok_don, &rx, &ry, &gw, &gh, &bw, &depth)) {
-		return;
-	}
-	if (!XTranslateCoordinates(dpy, pencere, root, 0, 0, &wx, &wy, &cocuk)) {
-		return;
-	}
-
-	if (out_x != NULL) *out_x = (int32_t)wx;
-	if (out_y != NULL) *out_y = (int32_t)wy;
-	if (out_w != NULL) *out_w = (int32_t)gw;
-	if (out_h != NULL) *out_h = (int32_t)gh;
-
-	/* Pencere çerçevesi ve başlık çubuğu payı */
-	x0 = (int32_t)wx - 24;
-	y0 = (int32_t)wy - 48;
-	x1 = (int32_t)wx + (int32_t)gw + 24;
-	y1 = (int32_t)wy + (int32_t)gh + 24;
-	if (x0 < 0) x0 = 0;
-	if (y0 < 0) y0 = 0;
-	if (x1 > kare->genislik) x1 = kare->genislik;
-	if (y1 > kare->yukseklik) y1 = kare->yukseklik;
-
-	for (y = y0; y < y1; y++) {
-		uint8_t *satir = kare->piksel + ((size_t)y * (size_t)kare->genislik + (size_t)x0) * 3u;
-		for (x = x0; x < x1; x++) {
-			size_t p = (size_t)(x - x0) * 3u;
-			satir[p + 0u] = 16u;
-			satir[p + 1u] = 20u;
-			satir[p + 2u] = 26u;
-		}
-	}
-}
-
-/* ------------------------------------------- X11 pencere yardımcı fonksiyonları */
+/* ------------------------------------------- X11 canlı izleme penceresi */
 
 static void pencere_utf8_baslik_ayarla(Display *dpy, Window win, const char *baslik)
 {
@@ -606,239 +345,428 @@ static void pencere_her_zaman_ustte_mesaj(Display *dpy, Window root, Window win)
 		   SubstructureRedirectMask | SubstructureNotifyMask, &ev);
 }
 
-static int xi2_dinleyici_baslat(Display *dpy, Window root, int *xi_opcode)
+static int pencere_kok_konum(Display *dpy, Window root, Window pencere,
+			     int32_t *out_x, int32_t *out_y,
+			     int32_t *out_w, int32_t *out_h)
 {
-	int event_ret = 0;
-	int err_ret = 0;
-	XIEventMask mask;
-	unsigned char bitler[XIMaskLen(XI_LASTEVENT)];
+	Window kok_don;
+	Window cocuk;
+	int rx = 0;
+	int ry = 0;
+	unsigned int gw = 0;
+	unsigned int gh = 0;
+	unsigned int bw = 0;
+	unsigned int depth = 0;
+	int wx = 0;
+	int wy = 0;
 
-	if (!XQueryExtension(dpy, "XInputExtension", xi_opcode, &event_ret, &err_ret)) {
+	if (pencere == 0) {
 		return 0;
 	}
-	memset(bitler, 0, sizeof(bitler));
-	XISetMask(bitler, XI_RawButtonPress);
-	XISetMask(bitler, XI_RawButtonRelease);
-	XISetMask(bitler, XI_RawKeyPress);
-	XISetMask(bitler, XI_RawKeyRelease);
-
-	mask.deviceid = XIAllMasterDevices;
-	mask.mask_len = (int)sizeof(bitler);
-	mask.mask = bitler;
-
-	XISelectEvents(dpy, root, &mask, 1);
-	XFlush(dpy);
+	if (!XGetGeometry(dpy, pencere, &kok_don, &rx, &ry, &gw, &gh, &bw, &depth)) {
+		return 0;
+	}
+	if (!XTranslateCoordinates(dpy, pencere, root, 0, 0, &wx, &wy, &cocuk)) {
+		return 0;
+	}
+	if (out_x != NULL) *out_x = (int32_t)wx;
+	if (out_y != NULL) *out_y = (int32_t)wy;
+	if (out_w != NULL) *out_w = (int32_t)gw;
+	if (out_h != NULL) *out_h = (int32_t)gh;
 	return 1;
 }
 
-/* ------------------------------------------- gerçek X11 canlı etkileşim tahtası */
+/* --------------------------------- gerçek zamanlı bağımsız El kuyruğu */
+
+typedef struct damgali_el_olayi {
+	echo_el_olayi olay;
+	echo_zaman zaman;
+} damgali_el_olayi;
+
+typedef struct el_olay_kuyrugu {
+	pthread_mutex_t kilit;
+	damgali_el_olayi *ogeler;
+	size_t sayi;
+	size_t kapasite;
+} el_olay_kuyrugu;
+
+static int el_kuyruk_baslat(el_olay_kuyrugu *k)
+{
+	memset(k, 0, sizeof(*k));
+	return pthread_mutex_init(&k->kilit, NULL);
+}
+
+static void el_kuyruk_yoket(el_olay_kuyrugu *k)
+{
+	pthread_mutex_destroy(&k->kilit);
+	free(k->ogeler);
+	memset(k, 0, sizeof(*k));
+}
+
+static void el_kuyruk_ekle(el_olay_kuyrugu *k, const echo_el_olayi *olay, const echo_zaman *zaman)
+{
+	pthread_mutex_lock(&k->kilit);
+	if (k->sayi == k->kapasite) {
+		size_t yeni_kap = (k->kapasite == 0) ? 64u : k->kapasite * 2u;
+		damgali_el_olayi *yeni = (damgali_el_olayi *)realloc(
+			k->ogeler, yeni_kap * sizeof(damgali_el_olayi));
+		if (yeni == NULL) {
+			pthread_mutex_unlock(&k->kilit);
+			return;
+		}
+		k->ogeler = yeni;
+		k->kapasite = yeni_kap;
+	}
+	k->ogeler[k->sayi].olay = *olay;
+	k->ogeler[k->sayi].zaman = *zaman;
+	k->sayi++;
+	pthread_mutex_unlock(&k->kilit);
+}
+
+/* Kuyruğu mikro kilit altında tek seferde çekip boşaltır (silme/budama yok) */
+static size_t el_kuyruk_cek(el_olay_kuyrugu *k, damgali_el_olayi **cikti)
+{
+	size_t n;
+
+	pthread_mutex_lock(&k->kilit);
+	*cikti = k->ogeler;
+	n = k->sayi;
+	k->ogeler = NULL;
+	k->sayi = 0;
+	k->kapasite = 0;
+	pthread_mutex_unlock(&k->kilit);
+	return n;
+}
+
+typedef struct el_kanal_baglam {
+	int el_fd;
+	el_olay_kuyrugu *kuyruk;
+	atomic_int *goz_bitti;
+} el_kanal_baglam;
 
 /*
- * --canli-senaryo seçildiğinde ekranın sol tarafında açılan gerçek X11 tahta
- * penceresi: Parça 1 bu gerçek pencerenin ekrandaki piksellerini MIT-SHM ile
- * gerçek zamanlı yakalar ve Parça 2 canlı zincirlerini gözle görülür biçimde örer.
+ * Gerçek zamanlı El -> Sinaps -> ML iş parçacığı:
+ * Göz kare işlemesi, Parça 1 veya Cairo/MP4 kodlaması nedeniyle ASLA bloklanmaz;
+ * her ham hareket satırı geldiği nanosaniyede Makine zamanı ile damgalanır.
  */
-typedef enum tahta_durumu {
-	TAHTA_BASLANGIC = 0,     /* Sağ üst tetik + Evet / Hayır düğmeli başlangıç sahnesi */
-	TAHTA_ORTA_PANEL = 1,    /* Sağ üst tık sonrası ekranın ortasında açılan yapısal panel */
-	TAHTA_HAYIR_SONUC = 2,   /* Hayır düğmesi sonrası yatay şeritli ayrı sonuç paneli */
-	TAHTA_GECIKMELI = 3,     /* Çok kare gecikmeli tepki için ayrı desen */
-	TAHTA_YABANCI = 4        /* Tamamen yabancı düz tek renkli sahne (hatırlamama) */
-} tahta_durumu;
-
-static void tahta_ciz(cairo_t *cr, int32_t tw, int32_t th,
-		      tahta_durumu durum, const char *asama_notu)
+static void *el_kanal_is_parcacigi(void *arg)
 {
-	int32_t x;
-	int32_t y;
+	el_kanal_baglam *bg = (el_kanal_baglam *)arg;
+	char tampon[4096];
+	size_t uzunluk = 0;
+	int veri_geldi = 0;
 
-	if (durum == TAHTA_YABANCI) {
-		/* Yabancı bağlam: kenarsız, köşesiz düz tek renkli yüzey */
-		cairo_set_source_rgb(cr, 0.56, 0.43, 0.33);
-		cairo_rectangle(cr, 0.0, 0.0, (double)tw, (double)th);
-		cairo_fill(cr);
-		return;
-	}
+	while (!atomic_load(&g_zincir_durdur)) {
+		struct pollfd pfd;
+		int pr;
 
-	/* Koyu taban */
-	cairo_set_source_rgb(cr, 0.11, 0.13, 0.16);
-	cairo_rectangle(cr, 0.0, 0.0, (double)tw, (double)th);
-	cairo_fill(cr);
-
-	if (durum == TAHTA_GECIKMELI) {
-		/* Yatay şerit dokulu ayrı bağlam */
-		for (y = 0; y < th; y += 16) {
-			if (((y / 16) % 2) == 0) {
-				cairo_set_source_rgb(cr, 0.82, 0.76, 0.88);
-			} else {
-				cairo_set_source_rgb(cr, 0.24, 0.20, 0.30);
-			}
-			cairo_rectangle(cr, 0.0, (double)y, (double)tw, 16.0);
-			cairo_fill(cr);
+		pfd.fd = bg->el_fd;
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		pr = poll(&pfd, 1, 20);
+		if (pr < 0) {
+			if (errno == EINTR) continue;
+			break;
 		}
-		return;
-	}
-
-	/* Sol üstte sabit köşe/dama imzası */
-	for (y = 0; y < 96; y += 12) {
-		for (x = 0; x < 96; x += 12) {
-			if ((((x / 12) + (y / 12)) % 2) == 0) {
-				cairo_set_source_rgb(cr, 0.92, 0.94, 0.96);
-			} else {
-				cairo_set_source_rgb(cr, 0.10, 0.12, 0.14);
+		if (pr == 0) {
+			if (atomic_load(bg->goz_bitti)) {
+				break;
 			}
-			cairo_rectangle(cr, 24.0 + (double)x, 24.0 + (double)y, 12.0, 12.0);
-			cairo_fill(cr);
+			continue;
 		}
-	}
-
-	/* Sağ üst köşe tetik düğmesi */
-	cairo_set_source_rgb(cr, 0.18, 0.56, 0.86);
-	cairo_rectangle(cr, (double)(tw - 130), 24.0, 106.0, 42.0);
-	cairo_fill(cr);
-
-	/* Alt kısımda Evet ve Hayır düğmeleri */
-	cairo_set_source_rgb(cr, 0.14, 0.68, 0.42);
-	cairo_rectangle(cr, 40.0, (double)(th - 76), 140.0, 44.0);
-	cairo_fill(cr);
-
-	cairo_set_source_rgb(cr, 0.82, 0.24, 0.24);
-	cairo_rectangle(cr, (double)(tw - 180), (double)(th - 76), 140.0, 44.0);
-	cairo_fill(cr);
-
-	cairo_select_font_face(cr, "DejaVu Sans Mono",
-			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-	cairo_set_font_size(cr, 13.0);
-	cairo_set_source_rgb(cr, 0.98, 0.99, 1.0);
-	cairo_move_to(cr, (double)(tw - 118), 50.0);
-	cairo_show_text(cr, "Panel Aç");
-	cairo_move_to(cr, 90.0, (double)(th - 49));
-	cairo_show_text(cr, "EVET");
-	cairo_move_to(cr, (double)(tw - 134), (double)(th - 49));
-	cairo_show_text(cr, "HAYIR");
-
-	if (asama_notu != NULL) {
-		cairo_set_font_size(cr, 12.0);
-		cairo_set_source_rgb(cr, 0.72, 0.84, 0.95);
-		cairo_move_to(cr, 136.0, 50.0);
-		cairo_show_text(cr, asama_notu);
-	}
-
-	if (durum == TAHTA_ORTA_PANEL) {
-		/* Ekran ortasında beliren dama dokulu yapısal panel */
-		int32_t ox = tw / 2 - 64;
-		int32_t oy = th / 2 - 48;
-		for (y = 0; y < 96; y += 8) {
-			for (x = 0; x < 128; x += 8) {
-				if ((((x / 8) + (y / 8)) % 2) == 0) {
-					cairo_set_source_rgb(cr, 0.96, 0.82, 0.24);
-				} else {
-					cairo_set_source_rgb(cr, 0.14, 0.16, 0.20);
+		if (pfd.revents & POLLIN) {
+			ssize_t ok = read(bg->el_fd, tampon + uzunluk,
+					  sizeof(tampon) - 1u - uzunluk);
+			if (ok > 0) {
+				char *bas = tampon;
+				char *nl;
+				veri_geldi = 1;
+				uzunluk += (size_t)ok;
+				tampon[uzunluk] = '\0';
+				while ((nl = strchr(bas, '\n')) != NULL) {
+					echo_el_olayi olay;
+					*nl = '\0';
+					if (echo_el_satir_ayristir(bas, &olay) == 1) {
+						echo_zaman ez = echo_zaman_simdi();
+						el_kuyruk_ekle(bg->kuyruk, &olay, &ez);
+					}
+					bas = nl + 1;
 				}
-				cairo_rectangle(cr, (double)(ox + x), (double)(oy + y), 8.0, 8.0);
-				cairo_fill(cr);
+				uzunluk = strlen(bas);
+				if (uzunluk > 0 && bas != tampon) {
+					memmove(tampon, bas, uzunluk);
+				}
+			} else if (ok == 0) {
+				if (uzunluk > 0) {
+					echo_el_olayi olay;
+					tampon[uzunluk] = '\0';
+					if (echo_el_satir_ayristir(tampon, &olay) == 1) {
+						echo_zaman ez = echo_zaman_simdi();
+						el_kuyruk_ekle(bg->kuyruk, &olay, &ez);
+					}
+					uzunluk = 0;
+				}
+				if (veri_geldi || atomic_load(bg->goz_bitti)) {
+					break;
+				}
+				kisa_bekle_ms(10);
 			}
+		} else if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+			if (veri_geldi || atomic_load(bg->goz_bitti)) {
+				break;
+			}
+			kisa_bekle_ms(10);
 		}
-	} else if (durum == TAHTA_HAYIR_SONUC) {
-		/* Hayır sonrası farklı bölgede beliren yatay şerit sonuç paneli */
-		int32_t ox = tw / 2 + 40;
-		int32_t oy = th / 2 - 36;
-		for (y = 0; y < 84; y += 6) {
-			if (((y / 6) % 2) == 0) {
-				cairo_set_source_rgb(cr, 0.94, 0.34, 0.28);
-			} else {
-				cairo_set_source_rgb(cr, 0.22, 0.10, 0.12);
+	}
+
+	return NULL;
+}
+
+static int el_olayi_parca1_icin_eylem_mi(echo_el_komut_turu tur)
+{
+	/*
+	 * Bırakma olayları (BTN_UP / KEY_UP) Parça 2'ye ham hareket olarak eklenir;
+	 * fakat Parça 1'in basma anında kilitlediği referans sahneyi ezmemek için
+	 * Parça 1'e yeni eylem başlangıcı olarak gönderilmez.
+	 */
+	return (tur != ECHO_EL_BTN_UP && tur != ECHO_EL_KEY_UP);
+}
+
+/* ------------------------------------------- hızlı Göz ham akış okuyucusu */
+
+typedef struct goz_akis_okuyucu {
+	int fd;
+	int eof;
+	int veri_geldi;
+	char *tampon;
+	size_t kapasite;
+	size_t bas;
+	size_t son;
+} goz_akis_okuyucu;
+
+static int goz_okuyucu_baslat(goz_akis_okuyucu *ok, int fd)
+{
+	int fl;
+
+	memset(ok, 0, sizeof(*ok));
+	ok->fd = fd;
+	ok->kapasite = 65536u;
+	ok->tampon = (char *)malloc(ok->kapasite);
+	if (ok->tampon == NULL) {
+		return -1;
+	}
+	fl = fcntl(fd, F_GETFL, 0);
+	if (fl >= 0) {
+		(void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	}
+	return 0;
+}
+
+static void goz_okuyucu_yoket(goz_akis_okuyucu *ok)
+{
+	free(ok->tampon);
+	memset(ok, 0, sizeof(*ok));
+}
+
+/*
+ * Dönüş: 1 satır okundu, 0 şimdilik boru boş (EAGAIN), -1 EOF/hata.
+ */
+static int goz_okuyucu_satir_al(goz_akis_okuyucu *ok, char *cikti, size_t boyut)
+{
+	while (1) {
+		size_t mevcut = ok->son - ok->bas;
+		if (mevcut > 0) {
+			char *nl = (char *)memchr(ok->tampon + ok->bas, '\n', mevcut);
+			if (nl != NULL) {
+				size_t len = (size_t)(nl - (ok->tampon + ok->bas));
+				size_t kopya = (len < boyut - 1u) ? len : (boyut - 1u);
+				memcpy(cikti, ok->tampon + ok->bas, kopya);
+				cikti[kopya] = '\0';
+				ok->bas += len + 1u;
+				if (ok->bas == ok->son) {
+					ok->bas = 0;
+					ok->son = 0;
+				}
+				ok->veri_geldi = 1;
+				return 1;
 			}
-			cairo_rectangle(cr, (double)ox, (double)(oy + y), 144.0, 6.0);
-			cairo_fill(cr);
+			if (ok->eof) {
+				size_t kopya = (mevcut < boyut - 1u) ? mevcut : (boyut - 1u);
+				memcpy(cikti, ok->tampon + ok->bas, kopya);
+				cikti[kopya] = '\0';
+				ok->bas = 0;
+				ok->son = 0;
+				ok->veri_geldi = 1;
+				return 1;
+			}
+			if (ok->bas > 0) {
+				memmove(ok->tampon, ok->tampon + ok->bas, mevcut);
+				ok->bas = 0;
+				ok->son = mevcut;
+			}
+			if (ok->son >= ok->kapasite - 1u) {
+				size_t kopya = (ok->son < boyut - 1u) ? ok->son : (boyut - 1u);
+				memcpy(cikti, ok->tampon, kopya);
+				cikti[kopya] = '\0';
+				ok->bas = 0;
+				ok->son = 0;
+				ok->veri_geldi = 1;
+				return 1;
+			}
+		} else if (ok->eof) {
+			return -1;
+		}
+
+		{
+			ssize_t n = read(ok->fd, ok->tampon + ok->son,
+					 ok->kapasite - 1u - ok->son);
+			if (n > 0) {
+				ok->son += (size_t)n;
+				ok->veri_geldi = 1;
+				continue;
+			}
+			if (n == 0) {
+				ok->eof = 1;
+				continue;
+			}
+			if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+				return 0;
+			}
+			ok->eof = 1;
+			continue;
 		}
 	}
 }
 
-/* ------------------------------------------- canlı Parça 2 penceresi çizimi */
+/* ------------------------------------------- taşmayan canlı Parça 2 arayüzü */
 
-static void canli_zincir_paneli_ciz(cairo_t *cr, double px, double py, double pw, double ph,
+static void sure_kisa_bicimle(uint64_t sure_ns, char *tampon, size_t boyut)
+{
+	if (tampon == NULL || boyut == 0) {
+		return;
+	}
+	if (sure_ns < 1000ULL) {
+		snprintf(tampon, boyut, "%llu ns", (unsigned long long)sure_ns);
+	} else if (sure_ns < 1000000ULL) {
+		snprintf(tampon, boyut, "%.1f µs", (double)sure_ns / 1000.0);
+	} else if (sure_ns < 1000000000ULL) {
+		snprintf(tampon, boyut, "%.1f ms", (double)sure_ns / 1000000.0);
+	} else {
+		snprintf(tampon, boyut, "%.2f sn", (double)sure_ns / 1000000000.0);
+	}
+}
+
+static void kirp_baslat(cairo_t *cr, double x, double y, double w, double h)
+{
+	cairo_save(cr);
+	cairo_rectangle(cr, x, y, w, h);
+	cairo_clip(cr);
+}
+
+static void rgb24_to_bgra32(const echo_kare *kare, uint8_t *bgra)
+{
+	size_t n = (size_t)kare->genislik * (size_t)kare->yukseklik;
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		bgra[i * 4u + 0u] = kare->piksel[i * 3u + 2u];
+		bgra[i * 4u + 1u] = kare->piksel[i * 3u + 1u];
+		bgra[i * 4u + 2u] = kare->piksel[i * 3u + 0u];
+		bgra[i * 4u + 3u] = 255u;
+	}
+}
+
+static void canli_zincir_paneli_ciz(cairo_t *cr, double pw, double ph,
 				    int32_t ekran_g, int32_t ekran_y,
-				    const uint8_t *ekran_bgra,
+				    const uint8_t *onizleme_bgra,
 				    const echo_parca2_motor *p2,
 				    const echo_algi_paketi *son_pkt,
-				    int son_tik_var, int32_t son_tik_x, int32_t son_tik_y,
-				    int kisayol_goster)
+				    int son_tik_var, int32_t son_tik_x, int32_t son_tik_y)
 {
 	char satir[320];
 	char sure_metni[96];
 	const echo_zincir_halkasi *son = echo_parca2_son_halka(p2);
 	echo_zaman simdi = (son != NULL) ? son->zaman : echo_zaman_simdi();
-	double onizleme_w = 400.0;
-	double onizleme_h = 250.0;
-	double sag_x = px + onizleme_w + 28.0;
-	double sag_w = pw - onizleme_w - 44.0;
-	double alt_y = py + onizleme_h + 74.0;
+
+	double ust_h = 62.0;
+	double onizleme_x = 16.0;
+	double onizleme_y = ust_h + 8.0;
+	double onizleme_w = 480.0;
+	double onizleme_h = 300.0;
+
+	double sag_x = onizleme_x + onizleme_w + 16.0;
+	double sag_w = pw - sag_x - 16.0;
+
+	double alt_y = onizleme_y + onizleme_h + 16.0;
+	double alt_h = ph - alt_y - 36.0;
+	double sol_alt_w = (pw - 48.0) / 2.0;
+	double sag_alt_x = 16.0 + sol_alt_w + 16.0;
+	double sag_alt_w = pw - sag_alt_x - 16.0;
+
 	double y_imlec;
 	size_t i;
 
-	/* Koyu ana arka plan */
-	cairo_set_source_rgba(cr, 0.05, 0.07, 0.10, 0.96);
-	cairo_rectangle(cr, px, py, pw, ph);
+	/* Koyu arka plan */
+	cairo_set_source_rgb(cr, 0.05, 0.07, 0.10);
+	cairo_rectangle(cr, 0.0, 0.0, pw, ph);
 	cairo_fill(cr);
 
-	/* Dış çerçeve: hatırlama uyandıysa parlak yeşil, değişim varsa turuncu, durgunsa mavi */
+	/* Dış çerçeve */
 	cairo_set_line_width(cr, 2.0);
 	if (p2->son_hatirlama.uyanan_sayisi > 0) {
-		cairo_set_source_rgba(cr, 0.22, 0.92, 0.56, 0.95);
+		cairo_set_source_rgb(cr, 0.22, 0.92, 0.56);
 	} else if (son_pkt != NULL && !son_pkt->durgun) {
-		cairo_set_source_rgba(cr, 1.0, 0.48, 0.18, 0.95);
+		cairo_set_source_rgb(cr, 1.0, 0.52, 0.20);
 	} else {
-		cairo_set_source_rgba(cr, 0.26, 0.66, 0.94, 0.90);
+		cairo_set_source_rgb(cr, 0.26, 0.66, 0.94);
 	}
-	cairo_rectangle(cr, px + 1.0, py + 1.0, pw - 2.0, ph - 2.0);
+	cairo_rectangle(cr, 1.0, 1.0, pw - 2.0, ph - 2.0);
 	cairo_stroke(cr);
 
-	/* Üst başlık ve ikili zaman */
+	/* Üst şerit */
+	kirp_baslat(cr, 12.0, 6.0, pw - 24.0, ust_h - 6.0);
 	cairo_select_font_face(cr, "DejaVu Sans Mono",
 			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-	cairo_set_font_size(cr, 14.0);
-	cairo_set_source_rgba(cr, 0.36, 0.95, 0.68, 1.0);
-	cairo_move_to(cr, px + 16.0, py + 24.0);
-	cairo_show_text(cr, "echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama");
+	cairo_set_font_size(cr, 15.0);
+	cairo_set_source_rgb(cr, 0.36, 0.95, 0.68);
+	cairo_move_to(cr, 16.0, 26.0);
+	cairo_show_text(cr, "echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama (Göz -> Sinaps -> ML)");
 
 	cairo_select_font_face(cr, "DejaVu Sans Mono",
 			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-	cairo_set_font_size(cr, 11.0);
-	cairo_set_source_rgba(cr, 0.90, 0.94, 0.98, 1.0);
+	cairo_set_font_size(cr, 12.0);
+	cairo_set_source_rgb(cr, 0.90, 0.94, 0.98);
 	snprintf(satir, sizeof(satir),
-		 "İnsan zamanı: %s   |   Makine zamanı: %llu ns   |   Çözünürlük: %dx%d",
+		 "İnsan zamanı: %s   |   Makine zamanı: %llu ns   |   Göz retinası: %dx%d",
 		 simdi.insan_zamani, (unsigned long long)simdi.makine_ns, ekran_g, ekran_y);
-	cairo_move_to(cr, px + 16.0, py + 44.0);
+	cairo_move_to(cr, 16.0, 48.0);
 	cairo_show_text(cr, satir);
+	cairo_restore(cr);
 
-	/* Sol üst: Gerçek ekran canlı önizlemesi (sadece gösterim içindir, algı 1920x1200'dür) */
-	if (ekran_bgra != NULL) {
+	/* Sol üst: Yalnızca gerçek goz organından gelen retina önizlemesi */
+	if (onizleme_bgra != NULL) {
 		cairo_surface_t *ek_yuzey = cairo_image_surface_create_for_data(
-			(unsigned char *)(uintptr_t)ekran_bgra,
+			(unsigned char *)(uintptr_t)onizleme_bgra,
 			CAIRO_FORMAT_ARGB32, ekran_g, ekran_y, ekran_g * 4);
 		double sx = onizleme_w / (double)ekran_g;
 		double sy = onizleme_h / (double)ekran_y;
 
-		cairo_save(cr);
-		cairo_translate(cr, px + 16.0, py + 58.0);
+		kirp_baslat(cr, onizleme_x, onizleme_y, onizleme_w, onizleme_h);
+		cairo_translate(cr, onizleme_x, onizleme_y);
 		cairo_scale(cr, sx, sy);
 		cairo_set_source_surface(cr, ek_yuzey, 0.0, 0.0);
 		cairo_paint(cr);
 
-		/* Gerçek değişen parçaları önizleme üstünde sarı çerçeveyle işaretle */
 		if (son_pkt != NULL) {
 			cairo_set_line_width(cr, 4.0);
 			cairo_set_source_rgba(cr, 1.0, 0.84, 0.16, 0.95);
-			for (i = 0; i < son_pkt->degisen_parca_sayisi && i < 32u; i++) {
+			for (i = 0; i < son_pkt->degisen_parca_sayisi; i++) {
 				const echo_degisen_parca *dp = &son_pkt->degisen_parcalar[i];
 				cairo_rectangle(cr, (double)dp->x, (double)dp->y,
 						(double)dp->genislik, (double)dp->yukseklik);
 				cairo_stroke(cr);
 			}
 		}
-
-		/* Son fare tıklama konumunu kırmızı halka ile işaretle */
 		if (son_tik_var) {
 			cairo_set_line_width(cr, 6.0);
 			cairo_set_source_rgba(cr, 1.0, 0.24, 0.22, 0.95);
@@ -849,355 +777,401 @@ static void canli_zincir_paneli_ciz(cairo_t *cr, double px, double py, double pw
 		cairo_surface_destroy(ek_yuzey);
 
 		cairo_set_line_width(cr, 1.0);
-		cairo_set_source_rgba(cr, 0.35, 0.45, 0.56, 0.90);
-		cairo_rectangle(cr, px + 16.0, py + 58.0, onizleme_w, onizleme_h);
+		cairo_set_source_rgb(cr, 0.34, 0.46, 0.58);
+		cairo_rectangle(cr, onizleme_x, onizleme_y, onizleme_w, onizleme_h);
 		cairo_stroke(cr);
 	}
 
-	/* Sağ üst: Canlı zincir ağı kutusu */
-	cairo_set_source_rgba(cr, 0.08, 0.11, 0.16, 0.95);
-	cairo_rectangle(cr, sag_x, py + 58.0, sag_w, onizleme_h);
+	/* Sağ üst: Canlı zincir ağı (tam kırpmalı) */
+	cairo_set_source_rgb(cr, 0.08, 0.11, 0.16);
+	cairo_rectangle(cr, sag_x, onizleme_y, sag_w, onizleme_h);
 	cairo_fill(cr);
 	cairo_set_line_width(cr, 1.0);
-	cairo_set_source_rgba(cr, 0.28, 0.54, 0.80, 0.86);
-	cairo_rectangle(cr, sag_x, py + 58.0, sag_w, onizleme_h);
+	cairo_set_source_rgb(cr, 0.28, 0.54, 0.80);
+	cairo_rectangle(cr, sag_x, onizleme_y, sag_w, onizleme_h);
 	cairo_stroke(cr);
 
+	kirp_baslat(cr, sag_x + 8.0, onizleme_y + 4.0, sag_w - 16.0, onizleme_h - 8.0);
 	cairo_select_font_face(cr, "DejaVu Sans Mono",
 			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-	cairo_set_font_size(cr, 12.0);
-	cairo_set_source_rgba(cr, 0.52, 0.84, 1.0, 1.0);
+	cairo_set_font_size(cr, 13.0);
+	cairo_set_source_rgb(cr, 0.52, 0.84, 1.0);
 	snprintf(satir, sizeof(satir),
 		 "Canlı zincir ağı (%zu zincir, %zu halka — silme/budama yok)",
 		 p2->zincir_sayisi, p2->zaman_cizgisi_sayisi);
-	cairo_move_to(cr, sag_x + 12.0, py + 78.0);
+	cairo_move_to(cr, sag_x + 12.0, onizleme_y + 24.0);
 	cairo_show_text(cr, satir);
 
 	cairo_select_font_face(cr, "DejaVu Sans Mono",
 			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-	cairo_set_font_size(cr, 11.0);
-	y_imlec = py + 98.0;
+	cairo_set_font_size(cr, 12.0);
+	y_imlec = onizleme_y + 48.0;
 	{
 		size_t bas = (p2->zincir_sayisi > 5u) ? (p2->zincir_sayisi - 5u) : 0u;
 		for (i = bas; i < p2->zincir_sayisi; i++) {
 			const echo_deneyim_zinciri *z = &p2->zincirler[i];
 			int etkin = (p2->aktif_zincir_var && i == p2->aktif_zincir_indisi);
 			if (etkin) {
-				cairo_set_source_rgba(cr, 0.42, 0.98, 0.66, 1.0);
+				cairo_set_source_rgb(cr, 0.42, 0.98, 0.66);
 			} else {
-				cairo_set_source_rgba(cr, 0.84, 0.88, 0.94, 0.95);
+				cairo_set_source_rgb(cr, 0.84, 0.88, 0.94);
 			}
 			snprintf(satir, sizeof(satir),
-				 "Zincir #%llu: %zu halka (%zu gözlem, %zu hareket, %zu zeng.)%s",
+				 "Zincir #%llu: %zu halka (%zu gözlem, %zu hareket, %zu zenginleştirme)%s",
 				 (unsigned long long)z->zincir_no,
 				 z->halka_sayisi, z->gozlem_sayisi, z->hareket_sayisi,
 				 z->toplam_zenginlestirme,
 				 etkin ? " [Etkin]" : "");
 			cairo_move_to(cr, sag_x + 12.0, y_imlec);
 			cairo_show_text(cr, satir);
-			y_imlec += 18.0;
+			y_imlec += 21.0;
 		}
 	}
 
-	/* Etkin zincirin son halkalarını görsel akış olarak çiz */
+	/* Etkin zincirdeki son halkalar */
 	if (p2->aktif_zincir_var) {
 		const echo_deneyim_zinciri *az = &p2->zincirler[p2->aktif_zincir_indisi];
 		size_t h_bas = (az->halka_sayisi > 5u) ? (az->halka_sayisi - 5u) : 0u;
-		double ky = py + 206.0;
+		double ky = onizleme_y + 186.0;
 
-		cairo_set_source_rgba(cr, 0.65, 0.78, 0.92, 1.0);
-		cairo_move_to(cr, sag_x + 12.0, ky - 6.0);
+		cairo_set_source_rgb(cr, 0.66, 0.80, 0.94);
+		cairo_move_to(cr, sag_x + 12.0, ky - 8.0);
 		cairo_show_text(cr, "Etkin zincirdeki son halkalar:");
 
 		for (i = h_bas; i < az->halka_sayisi; i++) {
 			const echo_zincir_halkasi *hh = &az->halkalar[i];
-			double kx = sag_x + 12.0 + (double)(i - h_bas) * 100.0;
-			if (kx + 92.0 > sag_x + sag_w) break;
+			double kx = sag_x + 12.0 + (double)(i - h_bas) * 142.0;
+			if (kx + 132.0 > sag_x + sag_w - 8.0) break;
 
 			if (hh->tur == ECHO_HALKA_HAREKET) {
-				cairo_set_source_rgba(cr, 0.86, 0.34, 0.20, 0.90);
+				cairo_set_source_rgb(cr, 0.78, 0.28, 0.16);
 			} else if (hh->gozlem_mevcut && !hh->gozlem.durgun) {
-				cairo_set_source_rgba(cr, 0.16, 0.52, 0.78, 0.90);
+				cairo_set_source_rgb(cr, 0.14, 0.44, 0.68);
 			} else {
-				cairo_set_source_rgba(cr, 0.18, 0.24, 0.32, 0.90);
+				cairo_set_source_rgb(cr, 0.18, 0.24, 0.32);
 			}
-			cairo_rectangle(cr, kx, ky + 4.0, 90.0, 82.0);
+			cairo_rectangle(cr, kx, ky, 132.0, 96.0);
 			cairo_fill(cr);
 
-			cairo_set_source_rgba(cr, 0.96, 0.98, 1.0, 1.0);
+			kirp_baslat(cr, kx + 4.0, ky + 4.0, 124.0, 88.0);
+			cairo_set_font_size(cr, 11.0);
+			cairo_set_source_rgb(cr, 0.98, 0.99, 1.0);
 			snprintf(satir, sizeof(satir), "#%llu %s",
 				 (unsigned long long)hh->halka_no,
 				 hh->tur == ECHO_HALKA_HAREKET ? "El" : "Göz");
-			cairo_move_to(cr, kx + 6.0, ky + 22.0);
+			cairo_move_to(cr, kx + 8.0, ky + 20.0);
 			cairo_show_text(cr, satir);
 
 			if (hh->onceki_halka_var) {
-				echo_parca2_sure_bicimle(hh->onceki_halkadan_gecen_ns,
-							 sure_metni, sizeof(sure_metni));
-				snprintf(satir, sizeof(satir), "+%.10s", sure_metni);
+				sure_kisa_bicimle(hh->onceki_halkadan_gecen_ns,
+						  sure_metni, sizeof(sure_metni));
+				snprintf(satir, sizeof(satir), "+%s", sure_metni);
 			} else {
 				snprintf(satir, sizeof(satir), "Başlangıç");
 			}
-			cairo_move_to(cr, kx + 6.0, ky + 42.0);
+			cairo_move_to(cr, kx + 8.0, ky + 42.0);
 			cairo_show_text(cr, satir);
 
 			if (hh->zenginlestirme_sayisi > 0) {
-				cairo_set_source_rgba(cr, 1.0, 0.92, 0.36, 1.0);
+				cairo_set_source_rgb(cr, 1.0, 0.92, 0.36);
 				snprintf(satir, sizeof(satir), "Zeng: %zu", hh->zenginlestirme_sayisi);
-				cairo_move_to(cr, kx + 6.0, ky + 62.0);
+				cairo_move_to(cr, kx + 8.0, ky + 66.0);
 				cairo_show_text(cr, satir);
 			} else if (hh->tur == ECHO_HALKA_GOZLEM && hh->gozlem_mevcut) {
 				snprintf(satir, sizeof(satir), "Parça: %zu",
 					 hh->gozlem.degisen_parca_sayisi);
-				cairo_move_to(cr, kx + 6.0, ky + 62.0);
+				cairo_move_to(cr, kx + 8.0, ky + 66.0);
 				cairo_show_text(cr, satir);
 			}
+			cairo_restore(cr);
 		}
 	}
+	cairo_restore(cr);
 
-	/* Alt sol: Son halka olayı */
-	{
-		double kutu_w = (pw - 44.0) / 2.0;
-		double kutu_h = ph - (alt_y - py) - (kisayol_goster ? 36.0 : 16.0);
-		double sag_alt_x = px + 16.0 + kutu_w + 12.0;
+	/* Alt sol: Son halka olayı (tam kırpmalı) */
+	cairo_set_source_rgb(cr, 0.08, 0.11, 0.16);
+	cairo_rectangle(cr, 16.0, alt_y, sol_alt_w, alt_h);
+	cairo_fill(cr);
+	cairo_set_line_width(cr, 1.0);
+	cairo_set_source_rgb(cr, 0.32, 0.56, 0.78);
+	cairo_rectangle(cr, 16.0, alt_y, sol_alt_w, alt_h);
+	cairo_stroke(cr);
 
-		cairo_set_source_rgba(cr, 0.08, 0.11, 0.16, 0.95);
-		cairo_rectangle(cr, px + 16.0, alt_y, kutu_w, kutu_h);
-		cairo_fill(cr);
-		cairo_set_line_width(cr, 1.0);
-		cairo_set_source_rgba(cr, 0.32, 0.56, 0.78, 0.86);
-		cairo_rectangle(cr, px + 16.0, alt_y, kutu_w, kutu_h);
-		cairo_stroke(cr);
+	kirp_baslat(cr, 24.0, alt_y + 4.0, sol_alt_w - 16.0, alt_h - 8.0);
+	cairo_select_font_face(cr, "DejaVu Sans Mono",
+			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+	cairo_set_font_size(cr, 13.0);
+	cairo_set_source_rgb(cr, 1.0, 0.80, 0.34);
+	cairo_move_to(cr, 28.0, alt_y + 24.0);
+	cairo_show_text(cr, "Son halka olayı");
 
-		cairo_select_font_face(cr, "DejaVu Sans Mono",
-				       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-		cairo_set_font_size(cr, 12.0);
-		cairo_set_source_rgba(cr, 1.0, 0.78, 0.34, 1.0);
-		cairo_move_to(cr, px + 28.0, alt_y + 20.0);
-		cairo_show_text(cr, "Son halka olayı");
+	cairo_select_font_face(cr, "DejaVu Sans Mono",
+			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+	cairo_set_font_size(cr, 12.0);
+	cairo_set_source_rgb(cr, 0.92, 0.95, 0.98);
+	y_imlec = alt_y + 48.0;
 
-		cairo_select_font_face(cr, "DejaVu Sans Mono",
-				       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-		cairo_set_font_size(cr, 11.0);
-		cairo_set_source_rgba(cr, 0.92, 0.95, 0.98, 1.0);
-
-		y_imlec = alt_y + 42.0;
-		if (son == NULL) {
-			cairo_move_to(cr, px + 28.0, y_imlec);
-			cairo_show_text(cr, "Henüz halka kaydedilmedi.");
-		} else {
-			snprintf(satir, sizeof(satir), "Halka #%llu (Zincir #%zu, sıra %zu) — %s",
-				 (unsigned long long)son->halka_no,
-				 son->zincir_indisi + 1,
-				 son->zincir_ici_indis + 1,
-				 son->tur == ECHO_HALKA_GOZLEM ? "Görsel gözlem" : "Ham el hareketi");
-			cairo_move_to(cr, px + 28.0, y_imlec);
-			cairo_show_text(cr, satir);
-			y_imlec += 19.0;
-
-			if (son->tur == ECHO_HALKA_HAREKET && son->hareket_mevcut) {
-				char hm[96];
-				echo_el_olay_metin(&son->hareket, hm, sizeof(hm));
-				snprintf(satir, sizeof(satir), "Ham hareket: %s", hm);
-				cairo_move_to(cr, px + 28.0, y_imlec);
-				cairo_show_text(cr, satir);
-				y_imlec += 19.0;
-			} else if (son->tur == ECHO_HALKA_GOZLEM && son->gozlem_mevcut) {
-				const echo_algi_paketi *gp = &son->gozlem;
-				if (son->ilgili_hareket_var) {
-					echo_parca2_sure_bicimle(son->son_hareketten_gecen_ns,
-								 sure_metni, sizeof(sure_metni));
-					snprintf(satir, sizeof(satir),
-						 "Hareketten geçen süre: %s", sure_metni);
-				} else {
-					snprintf(satir, sizeof(satir),
-						 "Hareketten geçen süre: Öncesinde hareket yok");
-				}
-				cairo_move_to(cr, px + 28.0, y_imlec);
-				cairo_show_text(cr, satir);
-				y_imlec += 19.0;
-
-				snprintf(satir, sizeof(satir),
-					 "Değişen parçalar: %zu | Değişen piksel: %llu | Şiddet: %.2f",
-					 gp->degisen_parca_sayisi,
-					 (unsigned long long)gp->toplam_degisen_piksel,
-					 gp->genel_degisim_siddeti);
-				cairo_move_to(cr, px + 28.0, y_imlec);
-				cairo_show_text(cr, satir);
-				y_imlec += 19.0;
-
-				snprintf(satir, sizeof(satir),
-					 "Genel sahne: kenar=%.2f | anahtar=%zu | kıyaslanan halka=%zu",
-					 gp->genel_sahne.kenar_enerjisi,
-					 gp->genel_sahne.anahtar_nokta_sayisi,
-					 son->eslesme_sayisi);
-				cairo_move_to(cr, px + 28.0, y_imlec);
-				cairo_show_text(cr, satir);
-				y_imlec += 19.0;
-
-				if (gp->eylem_karsilastirma.mevcut) {
-					const echo_eylem_karsilastirma *ek = &gp->eylem_karsilastirma;
-					cairo_set_source_rgba(cr, 0.56, 0.94, 0.72, 1.0);
-					snprintf(satir, sizeof(satir),
-						 "İlk sahneye göre: yeni=%zu kaybolan=%zu sabit=%zu yön=%.3f",
-						 ek->sahne_farki.yeni_beliren_yapi,
-						 ek->sahne_farki.kaybolan_yapi,
-						 ek->sahne_farki.sabit_kalan_yapi,
-						 ek->sahne_farki.yon_benzerligi);
-					cairo_move_to(cr, px + 28.0, y_imlec);
-					cairo_show_text(cr, satir);
-					y_imlec += 19.0;
-				}
-			}
-
-			/* Etkin zincirde geriye dönük zenginleştirilmiş son hareket halkasını göster */
-			if (p2->aktif_zincir_var) {
-				const echo_deneyim_zinciri *az = &p2->zincirler[p2->aktif_zincir_indisi];
-				size_t hi_t;
-				for (hi_t = az->halka_sayisi; hi_t > 0; hi_t--) {
-					const echo_zincir_halkasi *zh = &az->halkalar[hi_t - 1];
-					if (zh->tur == ECHO_HALKA_HAREKET && zh->zenginlestirme_sayisi > 0) {
-						const echo_zenginlestirme_kaydi *zk =
-							&zh->zenginlestirmeler[zh->zenginlestirme_sayisi - 1];
-						cairo_set_source_rgba(cr, 1.0, 0.92, 0.42, 1.0);
-						snprintf(satir, sizeof(satir),
-							 "Geriye dönük zenginleştirme (Halka #%llu, %zu kayıt):",
-							 (unsigned long long)zh->halka_no,
-							 zh->zenginlestirme_sayisi);
-						cairo_move_to(cr, px + 28.0, y_imlec);
-						cairo_show_text(cr, satir);
-						y_imlec += 18.0;
-
-						snprintf(satir, sizeof(satir),
-							 "  yeni=%zu, kaybolan=%zu, sabit=%zu (px=%llu)",
-							 zk->ilk_sahneye_gore_fark.yeni_beliren_yapi,
-							 zk->ilk_sahneye_gore_fark.kaybolan_yapi,
-							 zk->ilk_sahneye_gore_fark.sabit_kalan_yapi,
-							 (unsigned long long)zk->referansa_gore_degisen_px);
-						cairo_move_to(cr, px + 28.0, y_imlec);
-						cairo_show_text(cr, satir);
-						break;
-					}
-				}
-			}
-		}
-
-		/* Alt sağ: Şu an uyanan zincirler */
-		cairo_set_source_rgba(cr, 0.08, 0.11, 0.16, 0.95);
-		cairo_rectangle(cr, sag_alt_x, alt_y, kutu_w, kutu_h);
-		cairo_fill(cr);
-		cairo_set_line_width(cr, 1.0);
-		if (p2->son_hatirlama.uyanan_sayisi > 0) {
-			cairo_set_source_rgba(cr, 0.24, 0.92, 0.56, 0.95);
-		} else {
-			cairo_set_source_rgba(cr, 0.42, 0.50, 0.60, 0.86);
-		}
-		cairo_rectangle(cr, sag_alt_x, alt_y, kutu_w, kutu_h);
-		cairo_stroke(cr);
-
-		cairo_select_font_face(cr, "DejaVu Sans Mono",
-				       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-		cairo_set_font_size(cr, 12.0);
-		cairo_set_source_rgba(cr, 0.36, 0.96, 0.64, 1.0);
-		snprintf(satir, sizeof(satir), "Şu an uyanan zincirler (%zu adet)",
-			 p2->son_hatirlama.uyanan_sayisi);
-		cairo_move_to(cr, sag_alt_x + 12.0, alt_y + 20.0);
+	if (son == NULL) {
+		cairo_move_to(cr, 28.0, y_imlec);
+		cairo_show_text(cr, "Göz akışı bekleniyor...");
+	} else {
+		snprintf(satir, sizeof(satir), "Halka #%llu (Zincir #%zu, sıra %zu) — %s",
+			 (unsigned long long)son->halka_no,
+			 son->zincir_indisi + 1,
+			 son->zincir_ici_indis + 1,
+			 son->tur == ECHO_HALKA_GOZLEM ? "Görsel gözlem" : "Ham el hareketi");
+		cairo_move_to(cr, 28.0, y_imlec);
 		cairo_show_text(cr, satir);
+		y_imlec += 22.0;
 
-		cairo_select_font_face(cr, "DejaVu Sans Mono",
-				       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
-		cairo_set_font_size(cr, 11.0);
-		y_imlec = alt_y + 42.0;
+		if (son->tur == ECHO_HALKA_HAREKET && son->hareket_mevcut) {
+			char hm[96];
+			echo_el_olay_metin(&son->hareket, hm, sizeof(hm));
+			snprintf(satir, sizeof(satir), "Ham hareket: %s", hm);
+			cairo_move_to(cr, 28.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 22.0;
+		} else if (son->tur == ECHO_HALKA_GOZLEM && son->gozlem_mevcut) {
+			const echo_algi_paketi *gp = &son->gozlem;
 
-		if (p2->son_hatirlama.uyanan_sayisi == 0) {
-			cairo_set_source_rgba(cr, 0.78, 0.84, 0.90, 1.0);
-			cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
-			cairo_show_text(cr, "Örtüşen geçmiş zincir yok (hatırlamama korundu).");
-			y_imlec += 19.0;
-			cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
-			cairo_show_text(cr, "Zorla eşleştirme yapılmadı, hiçbir kayıt silinmedi.");
-		} else {
-			for (i = 0; i < p2->son_hatirlama.uyanan_sayisi && i < 4u; i++) {
-				const echo_uyanan_zincir *u = &p2->son_hatirlama.uyananlar[i];
-				cairo_set_source_rgba(cr, 0.94, 0.98, 1.0, 1.0);
+			if (son->ilgili_hareket_var) {
+				echo_parca2_sure_bicimle(son->son_hareketten_gecen_ns,
+							 sure_metni, sizeof(sure_metni));
 				snprintf(satir, sizeof(satir),
-					 "%zu. Zincir #%llu (Halka #%llu) | Yakınlık: %.4f",
-					 i + 1,
-					 (unsigned long long)u->zincir_no,
-					 (unsigned long long)u->en_yakin_halka_no,
-					 u->ham_yakinlik_derecesi);
-				cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
-				cairo_show_text(cr, satir);
-				y_imlec += 18.0;
-
-				cairo_set_source_rgba(cr, 0.64, 0.84, 0.94, 1.0);
+					 "Hareketten geçen gerçek süre: %s", sure_metni);
+			} else {
 				snprintf(satir, sizeof(satir),
-					 "   yön=%.3f sabit=%zu hareket=%s",
-					 u->genel_sahne_olcusu.ham_fark.yon_benzerligi,
-					 u->genel_sahne_olcusu.ham_fark.sabit_kalan_yapi,
-					 u->hareket_ortusmesi_var ? "örtüştü" : "yok");
-				cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
+					 "Hareketten geçen gerçek süre: Öncesinde hareket yok");
+			}
+			cairo_move_to(cr, 28.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 22.0;
+
+			snprintf(satir, sizeof(satir),
+				 "Değişen parçalar: %zu | Değişen piksel: %llu | Şiddet: %.2f",
+				 gp->degisen_parca_sayisi,
+				 (unsigned long long)gp->toplam_degisen_piksel,
+				 gp->genel_degisim_siddeti);
+			cairo_move_to(cr, 28.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 22.0;
+
+			snprintf(satir, sizeof(satir),
+				 "Genel sahne: kenar=%.2f | anahtar=%zu | kıyaslanan=%zu",
+				 gp->genel_sahne.kenar_enerjisi,
+				 gp->genel_sahne.anahtar_nokta_sayisi,
+				 son->eslesme_sayisi);
+			cairo_move_to(cr, 28.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 22.0;
+
+			if (gp->eylem_karsilastirma.mevcut) {
+				const echo_eylem_karsilastirma *ek = &gp->eylem_karsilastirma;
+				cairo_set_source_rgb(cr, 0.56, 0.94, 0.72);
+				snprintf(satir, sizeof(satir),
+					 "İlk sahneye göre: yeni=%zu | kaybolan=%zu | sabit=%zu",
+					 ek->sahne_farki.yeni_beliren_yapi,
+					 ek->sahne_farki.kaybolan_yapi,
+					 ek->sahne_farki.sabit_kalan_yapi);
+				cairo_move_to(cr, 28.0, y_imlec);
 				cairo_show_text(cr, satir);
-				y_imlec += 21.0;
+				y_imlec += 22.0;
+			}
+		}
+
+		/* Etkin zincirdeki geriye dönük zenginleştirilmiş son hareket halkası */
+		if (p2->aktif_zincir_var) {
+			const echo_deneyim_zinciri *az = &p2->zincirler[p2->aktif_zincir_indisi];
+			size_t hi_t;
+			for (hi_t = az->halka_sayisi; hi_t > 0; hi_t--) {
+				const echo_zincir_halkasi *zh = &az->halkalar[hi_t - 1];
+				if (zh->tur == ECHO_HALKA_HAREKET && zh->zenginlestirme_sayisi > 0) {
+					const echo_zenginlestirme_kaydi *zk =
+						&zh->zenginlestirmeler[zh->zenginlestirme_sayisi - 1];
+					cairo_set_source_rgb(cr, 1.0, 0.92, 0.42);
+					snprintf(satir, sizeof(satir),
+						 "Geriye dönük zenginleştirme (Halka #%llu, %zu kayıt):",
+						 (unsigned long long)zh->halka_no,
+						 zh->zenginlestirme_sayisi);
+					cairo_move_to(cr, 28.0, y_imlec);
+					cairo_show_text(cr, satir);
+					y_imlec += 21.0;
+
+					snprintf(satir, sizeof(satir),
+						 "  yeni=%zu, kaybolan=%zu, sabit=%zu (piksel=%llu)",
+						 zk->ilk_sahneye_gore_fark.yeni_beliren_yapi,
+						 zk->ilk_sahneye_gore_fark.kaybolan_yapi,
+						 zk->ilk_sahneye_gore_fark.sabit_kalan_yapi,
+						 (unsigned long long)zk->referansa_gore_degisen_px);
+					cairo_move_to(cr, 28.0, y_imlec);
+					cairo_show_text(cr, satir);
+					break;
+				}
 			}
 		}
 	}
+	cairo_restore(cr);
 
-	if (kisayol_goster) {
-		cairo_set_source_rgba(cr, 0.65, 0.78, 0.90, 1.0);
-		cairo_move_to(cr, px + 16.0, py + ph - 12.0);
-		cairo_show_text(cr, "[N] Yeni zincir başlat   [C] Anlık sahneyi kaydet   [Q / Esc] Videoyu kaydet ve çık");
+	/* Alt sağ: Şu an uyanan zincirler (tam kırpmalı) */
+	cairo_set_source_rgb(cr, 0.08, 0.11, 0.16);
+	cairo_rectangle(cr, sag_alt_x, alt_y, sag_alt_w, alt_h);
+	cairo_fill(cr);
+	cairo_set_line_width(cr, 1.0);
+	if (p2->son_hatirlama.uyanan_sayisi > 0) {
+		cairo_set_source_rgb(cr, 0.24, 0.92, 0.56);
+	} else {
+		cairo_set_source_rgb(cr, 0.42, 0.50, 0.60);
 	}
+	cairo_rectangle(cr, sag_alt_x, alt_y, sag_alt_w, alt_h);
+	cairo_stroke(cr);
+
+	kirp_baslat(cr, sag_alt_x + 8.0, alt_y + 4.0, sag_alt_w - 16.0, alt_h - 8.0);
+	cairo_select_font_face(cr, "DejaVu Sans Mono",
+			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+	cairo_set_font_size(cr, 13.0);
+	cairo_set_source_rgb(cr, 0.36, 0.96, 0.64);
+	snprintf(satir, sizeof(satir), "Şu an uyanan zincirler (%zu adet)",
+		 p2->son_hatirlama.uyanan_sayisi);
+	cairo_move_to(cr, sag_alt_x + 12.0, alt_y + 24.0);
+	cairo_show_text(cr, satir);
+
+	cairo_select_font_face(cr, "DejaVu Sans Mono",
+			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+	cairo_set_font_size(cr, 12.0);
+	y_imlec = alt_y + 48.0;
+
+	if (p2->son_hatirlama.uyanan_sayisi == 0) {
+		cairo_set_source_rgb(cr, 0.78, 0.84, 0.90);
+		cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
+		cairo_show_text(cr, "Örtüşen geçmiş zincir yok (hatırlamama korundu).");
+		y_imlec += 22.0;
+		cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
+		cairo_show_text(cr, "Zorla eşleştirme yapılmadı, hiçbir kayıt silinmedi.");
+	} else {
+		for (i = 0; i < p2->son_hatirlama.uyanan_sayisi && i < 4u; i++) {
+			const echo_uyanan_zincir *u = &p2->son_hatirlama.uyananlar[i];
+			cairo_set_source_rgb(cr, 0.94, 0.98, 1.0);
+			snprintf(satir, sizeof(satir),
+				 "%zu. Zincir #%llu (Halka #%llu) | Ham yakınlık: %.4f",
+				 i + 1,
+				 (unsigned long long)u->zincir_no,
+				 (unsigned long long)u->en_yakin_halka_no,
+				 u->ham_yakinlik_derecesi);
+			cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 20.0;
+
+			cairo_set_source_rgb(cr, 0.64, 0.84, 0.94);
+			snprintf(satir, sizeof(satir),
+				 "   yön=%.3f | sabit=%zu | hareket=%s",
+				 u->genel_sahne_olcusu.ham_fark.yon_benzerligi,
+				 u->genel_sahne_olcusu.ham_fark.sabit_kalan_yapi,
+				 u->hareket_ortusmesi_var ? "örtüştü" : "yok");
+			cairo_move_to(cr, sag_alt_x + 12.0, y_imlec);
+			cairo_show_text(cr, satir);
+			y_imlec += 24.0;
+		}
+	}
+	cairo_restore(cr);
+
+	/* Alt kısayol çubuğu */
+	kirp_baslat(cr, 12.0, ph - 30.0, pw - 24.0, 26.0);
+	cairo_select_font_face(cr, "DejaVu Sans Mono",
+			       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+	cairo_set_font_size(cr, 12.0);
+	cairo_set_source_rgb(cr, 0.68, 0.80, 0.92);
+	cairo_move_to(cr, 16.0, ph - 12.0);
+	cairo_show_text(cr, "[N] Yeni zincir başlat   [C] Anlık sahneyi kaydet   [Q / Esc] Videoyu kaydet ve çık");
+	cairo_restore(cr);
+}
+
+static void el_kuyrugunu_isle(el_olay_kuyrugu *kuyruk,
+			      echo_parca1_motor *p1,
+			      echo_parca2_motor *p2,
+			      bolum_listesi *bolumler,
+			      uint64_t baslangic_tekduze,
+			      int32_t ekran_g,
+			      int32_t ekran_y,
+			      int *son_tik_var,
+			      int32_t *son_tik_x,
+			      int32_t *son_tik_y,
+			      int *degisti)
+{
+	damgali_el_olayi *dizi = NULL;
+	size_t n = el_kuyruk_cek(kuyruk, &dizi);
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		const echo_el_olayi *olay = &dizi[i].olay;
+		const echo_zaman *ez = &dizi[i].zaman;
+
+		if (el_olayi_parca1_icin_eylem_mi(olay->tur)) {
+			(void)echo_parca1_el_olayi_isle(p1, olay, ez);
+		}
+		if (echo_parca2_el_hareketi_ekle(p2, olay, ez) != NULL) {
+			*degisti = 1;
+		}
+
+		if (olay->tur == ECHO_EL_MOVE_ABS) {
+			*son_tik_var = 1;
+			*son_tik_x = olay->a;
+			*son_tik_y = olay->b;
+		} else if (olay->tur == ECHO_EL_MOVE_REL) {
+			if (!(*son_tik_var)) {
+				*son_tik_var = 1;
+				*son_tik_x = ekran_g / 2;
+				*son_tik_y = ekran_y / 2;
+			}
+			*son_tik_x += olay->a;
+			*son_tik_y += olay->b;
+			if (*son_tik_x < 0) *son_tik_x = 0;
+			if (*son_tik_y < 0) *son_tik_y = 0;
+			if (*son_tik_x >= ekran_g) *son_tik_x = ekran_g - 1;
+			if (*son_tik_y >= ekran_y) *son_tik_y = ekran_y - 1;
+		} else if (olay->tur == ECHO_EL_BTN_DOWN || olay->tur == ECHO_EL_KEY_DOWN) {
+			int64_t ms = 0;
+			char hmetin[96];
+			char bmetin[320];
+
+			if (ez->tekduze_ns >= baslangic_tekduze) {
+				ms = (int64_t)((ez->tekduze_ns - baslangic_tekduze) / 1000000ULL);
+			}
+			echo_el_olay_metin(olay, hmetin, sizeof(hmetin));
+			snprintf(bmetin, sizeof(bmetin),
+				 "El hareketi (%s) — %s | Makine zamanı: %llu ns",
+				 hmetin, ez->insan_zamani, (unsigned long long)ez->makine_ns);
+			bolum_ekle(bolumler, ms, bmetin);
+		}
+	}
+
+	free(dizi);
 }
 
 /* ------------------------------------------- ana canlı --test-zincir motoru */
-
-static void kisa_bekle_ms(long ms)
-{
-	struct timespec ts;
-	ts.tv_sec = ms / 1000L;
-	ts.tv_nsec = (ms % 1000L) * 1000000L;
-	nanosleep(&ts, NULL);
-}
-
-static echo_el_buton x11_buton_cevir(int detail)
-{
-	if (detail == 3) return ECHO_EL_BTN_SAG;
-	if (detail == 2) return ECHO_EL_BTN_ORTA;
-	return ECHO_EL_BTN_SOL;
-}
 
 int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 {
 	Display *dpy = NULL;
 	Window root = 0;
 	Window pencere = 0;
-	Window tahta_pencere = 0;
 	Atom wm_delete = 0;
 	cairo_surface_t *win_surface = NULL;
 	cairo_t *win_cr = NULL;
-	cairo_surface_t *tahta_surface = NULL;
-	cairo_t *tahta_cr = NULL;
-	XWindowAttributes attr;
-	x11_yakalayici yakalayici;
-	int xi_etkin = 0;
-	int xi_opcode = 0;
 
-	int32_t w = 0;
-	int32_t h = 0;
-	int32_t pencere_g = 980;
-	int32_t pencere_y = 600;
-	int32_t tahta_x = 40;
-	int32_t tahta_y = 60;
-	int32_t tahta_g = 560;
-	int32_t tahta_y_boy = 420;
+	/* Bellek-içi tek çizim yüzeyi (hem canlı pencere hem MP4 kaydı için; sıfır siyah kare) */
+	const int32_t tuval_g = 1280;
+	const int32_t tuval_y = 720;
+	cairo_surface_t *tuval_yuzey = NULL;
+	cairo_t *tuval_cr = NULL;
+
+	int32_t w = (ayar != NULL && ayar->ekran_genislik > 0) ? ayar->ekran_genislik : 1920;
+	int32_t h = (ayar != NULL && ayar->ekran_yukseklik > 0) ? ayar->ekran_yukseklik : 1200;
 	int32_t pen_x = 0;
 	int32_t pen_y = 0;
 	int32_t pen_w = 0;
 	int32_t pen_h = 0;
 
-	echo_kare tam_kare;
-	uint8_t *bgra = NULL;
+	uint8_t *onizleme_bgra = NULL;
 	echo_parca1_motor p1;
 	echo_parca2_motor p2;
 	const echo_algi_paketi *son_pkt = NULL;
@@ -1205,64 +1179,105 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 	video_kayit vk;
 	bolum_listesi bolumler;
 	int video_etkin = 0;
+
+	int goz_fd = STDIN_FILENO;
+	int goz_acildi = 0;
 	int el_fd = -1;
-	char el_tampon[1024];
-	size_t el_tampon_uzun = 0;
+	goz_akis_okuyucu goz_ok;
+	int goz_ok_hazir = 0;
+
+	el_olay_kuyrugu el_kuyruk;
+	int kuyruk_hazir = 0;
+	pthread_t el_ip;
+	int el_ip_basladi = 0;
+	atomic_int goz_bitti = 0;
+	el_kanal_baglam el_bg;
 
 	FILE *rapor = NULL;
 	echo_akis_modu akis_modu = (ayar != NULL) ? ayar->akis_modu : ECHO_AKIS_STANDART;
 	int pencere_ac = (ayar != NULL) ? ayar->pencere_ac : 1;
-	int canli_senaryo = (ayar != NULL) ? ayar->canli_senaryo : 0;
 	int32_t hedef_kare = (ayar != NULL) ? ayar->kare_sayisi : 0;
 	const char *video_yolu = (ayar != NULL && ayar->video_yolu != NULL && ayar->video_yolu[0] != '\0')
 		? ayar->video_yolu : "parca2_test_zincir.mp4";
+	const char *goz_yolu = (ayar != NULL && ayar->goz_kanal_yolu != NULL && ayar->goz_kanal_yolu[0] != '\0')
+		? ayar->goz_kanal_yolu : NULL;
+	const char *el_yolu = (ayar != NULL && ayar->el_kanal_yolu != NULL && ayar->el_kanal_yolu[0] != '\0')
+		? ayar->el_kanal_yolu : NULL;
 
 	int32_t kare_no = 0;
 	uint64_t baslangic_tekduze = 0;
+	uint64_t son_cizim_tekduze = 0;
 	int64_t son_pts_ms = 0;
+	uint64_t biriken_piksel = 0;
 	int son_tik_var = 0;
 	int32_t son_tik_x = 0;
 	int32_t son_tik_y = 0;
 	int elle_kaydet = 0;
+	int hata = -1;
+	char satir[512];
 	struct sigaction sa;
 
-	memset(&yakalayici, 0, sizeof(yakalayici));
-	memset(&tam_kare, 0, sizeof(tam_kare));
 	memset(&p1, 0, sizeof(p1));
 	memset(&p2, 0, sizeof(p2));
 	memset(&vk, 0, sizeof(vk));
 	memset(&bolumler, 0, sizeof(bolumler));
+	memset(&goz_ok, 0, sizeof(goz_ok));
+	memset(&el_bg, 0, sizeof(el_bg));
 
-	g_zincir_durdur = 0;
+	atomic_store(&g_zincir_durdur, 0);
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = zincir_sinyal_yakala;
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 
-	dpy = XOpenDisplay(NULL);
-	if (dpy == NULL) {
-		fprintf(stderr, "echo Parça 2: X11 ekranına bağlanılamadı (DISPLAY erişilemiyor)\n");
+	/* Biyolojiyi bypasslama yok: Göz akışı mutlaka gerçek goz kanalından gelmelidir */
+	if (goz_yolu != NULL) {
+		goz_fd = open(goz_yolu, O_RDONLY | O_NONBLOCK);
+		if (goz_fd < 0) {
+			fprintf(stderr, "echo Parça 2: Göz kanalı açılamadı (%s): %s\n",
+				goz_yolu, strerror(errno));
+			return -1;
+		}
+		goz_acildi = 1;
+	} else if (isatty(STDIN_FILENO)) {
+		fprintf(stderr,
+			"echo Parça 2: Göz kanalı bağlı değil (göz atlanarak ekran yakalanmaz).\n"
+			"Gerçek Göz akışını --goz-kanal veya boru ile bağlayın:\n"
+			"  ./goz -s 1 -i | ./echo-parca2 --test-zincir --ekran 1920x1200 --el-kanal /yol/el.fifo\n");
 		return -1;
 	}
-	root = DefaultRootWindow(dpy);
-	if (!XGetWindowAttributes(dpy, root, &attr) || attr.width < 64 || attr.height < 64) {
-		fprintf(stderr, "echo Parça 2: gerçek ekran boyutları okunamadı\n");
-		XCloseDisplay(dpy);
-		return -1;
-	}
-	w = attr.width;
-	h = attr.height;
 
-	if (echo_kare_olustur(&tam_kare, w, h) != 0 ||
-	    echo_parca1_baslat(&p1, w, h, akis_modu) != 0 ||
-	    echo_parca2_baslat(&p2, akis_modu) != 0) {
-		fprintf(stderr, "echo Parça 2: bellek veya motor başlatılamadı\n");
+	if (el_yolu != NULL) {
+		el_fd = open(el_yolu, O_RDONLY | O_NONBLOCK);
+		if (el_fd < 0) {
+			fprintf(stderr, "echo Parça 2: El kanalı açılamadı (%s): %s\n",
+				el_yolu, strerror(errno));
+			if (goz_acildi) close(goz_fd);
+			return -1;
+		}
+	}
+
+	if (echo_parca1_baslat(&p1, w, h, akis_modu) != 0 ||
+	    echo_parca2_baslat(&p2, akis_modu) != 0 ||
+	    goz_okuyucu_baslat(&goz_ok, goz_fd) != 0 ||
+	    el_kuyruk_baslat(&el_kuyruk) != 0) {
+		fprintf(stderr, "echo Parça 2: motor veya akış belleği başlatılamadı\n");
 		goto temizle;
 	}
-	bgra = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
-	if (bgra == NULL) {
-		fprintf(stderr, "echo Parça 2: görüntü katmanı belleği ayrılamadı\n");
+	goz_ok_hazir = 1;
+	kuyruk_hazir = 1;
+
+	onizleme_bgra = (uint8_t *)calloc((size_t)w * (size_t)h, 4u);
+	if (onizleme_bgra == NULL) {
+		fprintf(stderr, "echo Parça 2: önizleme tamponu ayrılamadı\n");
+		goto temizle;
+	}
+
+	tuval_yuzey = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tuval_g, tuval_y);
+	tuval_cr = cairo_create(tuval_yuzey);
+	if (tuval_yuzey == NULL || tuval_cr == NULL) {
+		fprintf(stderr, "echo Parça 2: çizim yüzeyi oluşturulamadı\n");
 		goto temizle;
 	}
 
@@ -1270,402 +1285,320 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 		rapor = fopen(ayar->rapor_yolu, "w");
 	}
 
-	x11_yakalayici_baslat(dpy, &yakalayici, w, h);
-
-	if (ayar != NULL && ayar->el_kanal_yolu != NULL && ayar->el_kanal_yolu[0] != '\0') {
-		el_fd = open(ayar->el_kanal_yolu, O_RDONLY | O_NONBLOCK);
-		if (el_fd < 0) {
-			fprintf(stderr, "echo Parça 2: El kanalı açılamadı (%s): %s\n",
-				ayar->el_kanal_yolu, strerror(errno));
-			goto temizle;
-		}
-	} else {
-		xi_etkin = xi2_dinleyici_baslat(dpy, root, &xi_opcode);
-	}
-
 	if (pencere_ac) {
-		int screen = DefaultScreen(dpy);
-		int32_t win_x;
-		int32_t win_y;
+		dpy = XOpenDisplay(NULL);
+		if (dpy != NULL) {
+			int screen = DefaultScreen(dpy);
+			XWindowAttributes attr;
+			int32_t win_x = 40;
+			int32_t win_y = 40;
 
-		if (pencere_g > w - 40) pencere_g = w - 40;
-		if (pencere_y > h - 80) pencere_y = h - 80;
-		win_x = w - pencere_g - 24;
-		win_y = h - pencere_y - 60;
-		if (win_x < 20) win_x = 20;
-		if (win_y < 40) win_y = 40;
+			root = DefaultRootWindow(dpy);
+			if (XGetWindowAttributes(dpy, root, &attr)) {
+				win_x = attr.width - tuval_g - 24;
+				win_y = attr.height - tuval_y - 48;
+				if (win_x < 20) win_x = 20;
+				if (win_y < 40) win_y = 40;
+			}
 
-		pencere = XCreateSimpleWindow(dpy, root, win_x, win_y,
-					      (unsigned int)pencere_g,
-					      (unsigned int)pencere_y,
-					      1,
-					      WhitePixel(dpy, screen),
-					      BlackPixel(dpy, screen));
-		pencere_utf8_baslik_ayarla(dpy, pencere,
-					   "echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama");
-		pencere_her_zaman_ustte_ozellik(dpy, pencere);
-		XSelectInput(dpy, pencere, ExposureMask | KeyPressMask | StructureNotifyMask);
-		wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
-		XSetWMProtocols(dpy, pencere, &wm_delete, 1);
-		XMapWindow(dpy, pencere);
-		XMoveWindow(dpy, pencere, win_x, win_y);
-		pencere_her_zaman_ustte_mesaj(dpy, root, pencere);
+			pencere = XCreateSimpleWindow(dpy, root, win_x, win_y,
+						      (unsigned int)tuval_g,
+						      (unsigned int)tuval_y,
+						      1,
+						      WhitePixel(dpy, screen),
+						      BlackPixel(dpy, screen));
+			pencere_utf8_baslik_ayarla(dpy, pencere,
+						   "echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama");
+			pencere_her_zaman_ustte_ozellik(dpy, pencere);
+			XSelectInput(dpy, pencere, ExposureMask | KeyPressMask | StructureNotifyMask);
+			wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
+			XSetWMProtocols(dpy, pencere, &wm_delete, 1);
+			XMapWindow(dpy, pencere);
+			XMoveWindow(dpy, pencere, win_x, win_y);
+			pencere_her_zaman_ustte_mesaj(dpy, root, pencere);
 
-		win_surface = cairo_xlib_surface_create(dpy, pencere,
-							DefaultVisual(dpy, screen),
-							pencere_g, pencere_y);
-		win_cr = cairo_create(win_surface);
-	}
-
-	if (canli_senaryo) {
-		int screen = DefaultScreen(dpy);
-		tahta_pencere = XCreateSimpleWindow(dpy, root, tahta_x, tahta_y,
-						    (unsigned int)tahta_g,
-						    (unsigned int)tahta_y_boy,
-						    1,
-						    WhitePixel(dpy, screen),
-						    BlackPixel(dpy, screen));
-		pencere_utf8_baslik_ayarla(dpy, tahta_pencere,
-					   "echo Parça 2 — Gerçek Ekran Etkileşim Tahtası");
-		pencere_her_zaman_ustte_ozellik(dpy, tahta_pencere);
-		XMapWindow(dpy, tahta_pencere);
-		XMoveWindow(dpy, tahta_pencere, tahta_x, tahta_y);
-		pencere_her_zaman_ustte_mesaj(dpy, root, tahta_pencere);
-
-		tahta_surface = cairo_xlib_surface_create(dpy, tahta_pencere,
-							  DefaultVisual(dpy, screen),
-							  tahta_g, tahta_y_boy);
-		tahta_cr = cairo_create(tahta_surface);
-		tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_BASLANGIC, "Başlangıç sahnesi");
-		cairo_surface_flush(tahta_surface);
-		XFlush(dpy);
-		kisa_bekle_ms(220);
-		if (hedef_kare <= 0) {
-			hedef_kare = 95;
+			win_surface = cairo_xlib_surface_create(dpy, pencere,
+								DefaultVisual(dpy, screen),
+								tuval_g, tuval_y);
+			win_cr = cairo_create(win_surface);
+			XFlush(dpy);
+			kisa_bekle_ms(120);
+			(void)pencere_kok_konum(dpy, root, pencere, &pen_x, &pen_y, &pen_w, &pen_h);
 		}
-	} else {
-		XFlush(dpy);
-		kisa_bekle_ms(120);
 	}
 
-	if (video_ac(&vk, video_yolu, w, h) == 0) {
+	if (video_ac(&vk, video_yolu, tuval_g, tuval_y) == 0) {
 		video_etkin = 1;
 	}
 
 	{
 		echo_zaman bas = echo_zaman_simdi();
 		char baslik[320];
-		baslangic_tekduze = bas.tekduze_ns;
-		fprintf(stdout,
-			"echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama Başladı\n"
-			"  Makine zamanı: %llu ns\n"
-			"  İnsan zamanı: %s\n"
-			"  Gerçek ekran çözünürlüğü: %dx%d (MIT-SHM: %s, İmleç: %s)\n"
-			"  El hareket kaynağı: %s\n"
-			"  Video kaydı: %s\n"
-			"  Kısayollar: [N] Yeni zincir başlat | [C] Anlık sahneyi kaydet | [Q / Esc / Ctrl+C] Kaydet ve çık\n",
-			(unsigned long long)bas.makine_ns,
-			bas.insan_zamani, w, h,
-			yakalayici.shm_etkin ? "açık" : "kapalı",
-			yakalayici.xfixes_etkin ? "açık" : "kapalı",
-			(el_fd >= 0) ? ayar->el_kanal_yolu : (xi_etkin ? "Gerçek XInput2 ham fare/klavye" : "kapalı"),
-			video_etkin ? video_yolu : "kapalı");
-		fflush(stdout);
 
+		baslangic_tekduze = bas.tekduze_ns;
+		son_cizim_tekduze = bas.tekduze_ns;
 		snprintf(baslik, sizeof(baslik),
 			 "Canlı zincir başlangıcı — %s | Makine zamanı: %llu ns",
 			 bas.insan_zamani, (unsigned long long)bas.makine_ns);
 		bolum_ekle(&bolumler, 0, baslik);
+
+		if (el_fd >= 0) {
+			el_bg.el_fd = el_fd;
+			el_bg.kuyruk = &el_kuyruk;
+			el_bg.goz_bitti = &goz_bitti;
+			if (pthread_create(&el_ip, NULL, el_kanal_is_parcacigi, &el_bg) == 0) {
+				el_ip_basladi = 1;
+			}
+		}
+
+		fprintf(stdout,
+			"echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama Başladı\n"
+			"  Makine zamanı: %llu ns\n"
+			"  İnsan zamanı: %s\n"
+			"  Göz retina çözünürlüğü: %dx%d (Göz kanalı: %s)\n"
+			"  El hareket kanalı: %s\n"
+			"  Video kaydı: %s\n"
+			"  Kısayollar: [N] Yeni zincir başlat | [C] Anlık sahneyi kaydet | [Q / Esc / Ctrl+C] Kaydet ve çık\n",
+			(unsigned long long)bas.makine_ns,
+			bas.insan_zamani, w, h,
+			(goz_yolu != NULL) ? goz_yolu : "standart girdi (gerçek goz akışı)",
+			(el_yolu != NULL) ? el_yolu : "bağlı değil",
+			video_etkin ? video_yolu : "kapalı");
+		fflush(stdout);
 	}
 
-	while (!g_zincir_durdur && (hedef_kare <= 0 || kare_no < hedef_kare)) {
-		echo_zaman simdi;
-		int64_t pts_ms;
-		int bu_karede_hareket_geldi = 0;
+	/* İlk kareden itibaren temiz çizim */
+	canli_zincir_paneli_ciz(tuval_cr, (double)tuval_g, (double)tuval_y,
+				w, h, onizleme_bgra, &p2, son_pkt,
+				son_tik_var, son_tik_x, son_tik_y);
+	cairo_surface_flush(tuval_yuzey);
+	if (win_cr != NULL) {
+		cairo_set_source_surface(win_cr, tuval_yuzey, 0.0, 0.0);
+		cairo_paint(win_cr);
+		cairo_surface_flush(win_surface);
+		XFlush(dpy);
+	}
+	if (video_etkin) {
+		(void)video_kare_yaz(&vk,
+				     cairo_image_surface_get_data(tuval_yuzey),
+				     cairo_image_surface_get_stride(tuval_yuzey),
+				     0);
+	}
 
-		/* X11 pencere ve gerçek XInput2 ham hareket olaylarını işle */
-		while (XPending(dpy) > 0) {
-			XEvent ev;
-			XNextEvent(dpy, &ev);
+	while (!atomic_load(&g_zincir_durdur) && (hedef_kare <= 0 || kare_no < hedef_kare)) {
+		int pencere_degisti = 0;
+		int kare_tetikle = 0;
+		int r;
 
-			if (ev.type == GenericEvent && xi_etkin &&
-			    ev.xcookie.extension == xi_opcode &&
-			    XGetEventData(dpy, &ev.xcookie)) {
-				XIRawEvent *raw = (XIRawEvent *)ev.xcookie.data;
-				echo_zaman hz = echo_zaman_simdi();
-				int evtype = ev.xcookie.evtype;
+		/* Yalnızca kendi gözlem penceresinin kısayol ve yeniden çizim olayları */
+		if (dpy != NULL) {
+			while (XPending(dpy) > 0) {
+				XEvent ev;
+				XNextEvent(dpy, &ev);
 
-				if (evtype == XI_RawButtonPress || evtype == XI_RawButtonRelease) {
-					Window r_ret;
-					Window c_ret;
-					int rx = 0;
-					int ry = 0;
-					int wx = 0;
-					int wy = 0;
-					unsigned int mask_ret = 0;
-					int icinde = 0;
-
-					if (XQueryPointer(dpy, root, &r_ret, &c_ret,
-							  &rx, &ry, &wx, &wy, &mask_ret)) {
-						if (pencere != 0 && pen_w > 0 &&
-						    rx >= pen_x && rx <= pen_x + pen_w &&
-						    ry >= pen_y && ry <= pen_y + pen_h) {
-							icinde = 1;
+				if (pencere != 0 && ev.xany.window == pencere) {
+					if (ev.type == MapNotify) {
+						pencere_her_zaman_ustte_mesaj(dpy, root, pencere);
+						(void)pencere_kok_konum(dpy, root, pencere,
+									&pen_x, &pen_y, &pen_w, &pen_h);
+						pencere_degisti = 1;
+					} else if (ev.type == ConfigureNotify) {
+						(void)pencere_kok_konum(dpy, root, pencere,
+									&pen_x, &pen_y, &pen_w, &pen_h);
+					} else if (ev.type == Expose) {
+						pencere_degisti = 1;
+					} else if (ev.type == ClientMessage &&
+						   (Atom)ev.xclient.data.l[0] == wm_delete) {
+						atomic_store(&g_zincir_durdur, 1);
+					} else if (ev.type == KeyPress) {
+						KeySym ks = XLookupKeysym(&ev.xkey, 0);
+						if (ks == XK_Escape || ks == XK_q || ks == XK_Q) {
+							atomic_store(&g_zincir_durdur, 1);
+						} else if (ks == XK_n || ks == XK_N) {
+							echo_zaman nz = echo_zaman_simdi();
+							(void)echo_parca2_yeni_zincir_baslat(&p2, "Elle başlatılan zincir", &nz);
+							elle_kaydet = 1;
+							kare_tetikle = 1;
+						} else if (ks == XK_c || ks == XK_C) {
+							elle_kaydet = 1;
+							kare_tetikle = 1;
 						}
-						if (!icinde && raw->detail >= 1 && raw->detail <= 3) {
-							echo_el_olayi mov;
-							echo_el_olayi btn;
-							char bsatir[64];
-
-							snprintf(bsatir, sizeof(bsatir), "MOVE_ABS %d %d", rx, ry);
-							if (echo_el_satir_ayristir(bsatir, &mov) == 1) {
-								(void)echo_parca1_el_olayi_isle(&p1, &mov, &hz);
-								(void)echo_parca2_el_hareketi_ekle(&p2, &mov, &hz);
-							}
-							memset(&btn, 0, sizeof(btn));
-							btn.tur = (evtype == XI_RawButtonPress)
-								? ECHO_EL_BTN_DOWN : ECHO_EL_BTN_UP;
-							btn.buton = x11_buton_cevir(raw->detail);
-							echo_el_olay_metin(&btn, btn.ham_metin, sizeof(btn.ham_metin));
-							(void)echo_parca1_el_olayi_isle(&p1, &btn, &hz);
-							(void)echo_parca2_el_hareketi_ekle(&p2, &btn, &hz);
-							son_tik_var = 1;
-							son_tik_x = (int32_t)rx;
-							son_tik_y = (int32_t)ry;
-							bu_karede_hareket_geldi = 1;
-						}
-					}
-				} else if (evtype == XI_RawKeyPress || evtype == XI_RawKeyRelease) {
-					int kod = raw->detail;
-					if (kod >= 1 && kod <= 248) {
-						echo_el_olayi tus;
-						memset(&tus, 0, sizeof(tus));
-						tus.tur = (evtype == XI_RawKeyPress)
-							? ECHO_EL_KEY_DOWN : ECHO_EL_KEY_UP;
-						tus.a = kod;
-						echo_el_olay_metin(&tus, tus.ham_metin, sizeof(tus.ham_metin));
-						(void)echo_parca1_el_olayi_isle(&p1, &tus, &hz);
-						(void)echo_parca2_el_hareketi_ekle(&p2, &tus, &hz);
-						bu_karede_hareket_geldi = 1;
-					}
-				}
-				XFreeEventData(dpy, &ev.xcookie);
-				continue;
-			}
-
-			if (pencere != 0 && ev.xany.window == pencere) {
-				if (ev.type == MapNotify) {
-					pencere_her_zaman_ustte_mesaj(dpy, root, pencere);
-				} else if (ev.type == ClientMessage &&
-					   (Atom)ev.xclient.data.l[0] == wm_delete) {
-					g_zincir_durdur = 1;
-				} else if (ev.type == KeyPress) {
-					KeySym ks = XLookupKeysym(&ev.xkey, 0);
-					if (ks == XK_Escape || ks == XK_q || ks == XK_Q) {
-						g_zincir_durdur = 1;
-					} else if (ks == XK_n || ks == XK_N) {
-						echo_zaman nz = echo_zaman_simdi();
-						(void)echo_parca2_yeni_zincir_baslat(&p2, "Elle başlatılan zincir", &nz);
-						elle_kaydet = 1;
-					} else if (ks == XK_c || ks == XK_C) {
-						elle_kaydet = 1;
 					}
 				}
 			}
 		}
-		if (g_zincir_durdur) {
+		if (atomic_load(&g_zincir_durdur)) {
 			break;
 		}
 
-		/* İsteğe bağlı --canli-senaryo: gerçek X11 tahta penceresinde canlı adımlar */
-		if (canli_senaryo && tahta_cr != NULL) {
-			echo_zaman sz = echo_zaman_simdi();
-			echo_el_olayi el;
+		/* Gerçek zamanlı El kuyruğundaki damgalı hareketleri kendi Makine zamanıyla işle */
+		el_kuyrugunu_isle(&el_kuyruk, &p1, &p2, &bolumler, baslangic_tekduze,
+				  w, h, &son_tik_var, &son_tik_x, &son_tik_y, &pencere_degisti);
 
-			if (kare_no == 6) {
-				/* Sağ üst köşeye tıklama -> ortada panel açılması */
-				char mstr[64];
-				snprintf(mstr, sizeof(mstr), "MOVE_ABS %d %d", tahta_x + tahta_g - 75, tahta_y + 45);
-				(void)echo_el_satir_ayristir(mstr, &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-
-				(void)echo_el_satir_ayristir("BTN_DOWN L", &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-				son_tik_var = 1;
-				son_tik_x = tahta_x + tahta_g - 75;
-				son_tik_y = tahta_y + 45;
-				bu_karede_hareket_geldi = 1;
-			} else if (kare_no == 10) {
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_ORTA_PANEL,
-					  "Senaryo 1: Ortada panel belirdi");
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-			} else if (kare_no == 20) {
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_BASLANGIC,
-					  "Senaryo 1: Ortadaki panel kayboldu");
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-			} else if (kare_no == 28) {
-				/* Aynı başlangıç sahnesinde Hayır düğmesine farklı hareket -> otomatik Zincir #2 */
-				char mstr[64];
-				snprintf(mstr, sizeof(mstr), "MOVE_ABS %d %d", tahta_x + tahta_g - 110, tahta_y + tahta_y_boy - 54);
-				(void)echo_el_satir_ayristir(mstr, &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-
-				(void)echo_el_satir_ayristir("BTN_DOWN R", &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-				son_tik_var = 1;
-				son_tik_x = tahta_x + tahta_g - 110;
-				son_tik_y = tahta_y + tahta_y_boy - 54;
-				bu_karede_hareket_geldi = 1;
-			} else if (kare_no == 32) {
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_HAYIR_SONUC,
-					  "Senaryo 2: Hayır dalı ayrı zincirde");
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-			} else if (kare_no == 42) {
-				/* Hatırlama testi: tekrar 1. bağlama dön */
-				(void)echo_parca2_yeni_zincir_baslat(&p2, "Yeniden karşılaşılan ilk bağlam", &sz);
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_BASLANGIC,
-					  "Senaryo 3: İlk sahneye dönüş");
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-				elle_kaydet = 1;
-			} else if (kare_no == 50) {
-				char mstr[64];
-				snprintf(mstr, sizeof(mstr), "MOVE_ABS %d %d", tahta_x + tahta_g - 75, tahta_y + 45);
-				(void)echo_el_satir_ayristir(mstr, &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-
-				(void)echo_el_satir_ayristir("BTN_DOWN L", &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-				son_tik_var = 1;
-				son_tik_x = tahta_x + tahta_g - 75;
-				son_tik_y = tahta_y + 45;
-				bu_karede_hareket_geldi = 1;
-			} else if (kare_no == 56) {
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_ORTA_PANEL,
-					  "Senaryo 3: Hatırlama — Zincir #1 uyanıyor");
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-			} else if (kare_no == 72) {
-				/* Hatırlamama testi: tamamen yabancı düz tek renkli sahne */
-				(void)echo_parca2_yeni_zincir_baslat(&p2, "Tamamen yabancı düz yüzey", &sz);
-				(void)echo_el_satir_ayristir("KEY_DOWN 65", &el);
-				(void)echo_parca1_el_olayi_isle(&p1, &el, &sz);
-				(void)echo_parca2_el_hareketi_ekle(&p2, &el, &sz);
-				tahta_ciz(tahta_cr, tahta_g, tahta_y_boy, TAHTA_YABANCI, NULL);
-				cairo_surface_flush(tahta_surface);
-				XFlush(dpy);
-				bu_karede_hareket_geldi = 1;
+		/* Gerçek Göz kanalından hazır tüm [X, Y, R, G, B] piksel satırlarını tüket */
+		while ((r = goz_okuyucu_satir_al(&goz_ok, satir, sizeof(satir))) == 1) {
+			echo_goz_olayi goz_olay;
+			int gr = echo_goz_satir_ayristir(satir, &goz_olay);
+			if (gr == 1) {
+				/* Kendi canlı penceresi açıksa kendi çiziminin ayna döngüsünü önle */
+				if (pencere != 0 && pen_w > 0 &&
+				    goz_olay.x >= pen_x - 8 && goz_olay.x < pen_x + pen_w + 8 &&
+				    goz_olay.y >= pen_y - 44 && goz_olay.y < pen_y + pen_h + 8) {
+					continue;
+				}
+				if (echo_parca1_goz_piksel_isle(&p1, &goz_olay) == 0) {
+					biriken_piksel++;
+				}
+			} else if (gr == 0 && biriken_piksel > 0) {
+				kare_tetikle = 1;
+				break;
 			}
 		}
 
-		/* Gerçek El -> Sinaps -> Parça 2 FIFO kanalı bağlıysa ham sinyalleri oku */
-		if (el_fd >= 0) {
-			ssize_t ok = read(el_fd, el_tampon + el_tampon_uzun,
-					  sizeof(el_tampon) - 1u - el_tampon_uzun);
-			if (ok > 0) {
-				char *satir_bas = el_tampon;
-				char *nl;
-				el_tampon_uzun += (size_t)ok;
-				el_tampon[el_tampon_uzun] = '\0';
-				while ((nl = strchr(satir_bas, '\n')) != NULL) {
-					echo_el_olayi el_olay;
-					*nl = '\0';
-					if (echo_el_satir_ayristir(satir_bas, &el_olay) == 1) {
-						echo_zaman ez = echo_zaman_simdi();
-						(void)echo_parca1_el_olayi_isle(&p1, &el_olay, &ez);
-						(void)echo_parca2_el_hareketi_ekle(&p2, &el_olay, &ez);
-						if (el_olay.tur == ECHO_EL_MOVE_ABS) {
-							son_tik_var = 1;
-							son_tik_x = el_olay.a;
-							son_tik_y = el_olay.b;
-						}
-						bu_karede_hareket_geldi = 1;
+		if (r < 0) {
+			if (biriken_piksel > 0) {
+				kare_tetikle = 1;
+			} else if (goz_ok.veri_geldi || !goz_acildi) {
+				break;
+			} else {
+				goz_ok.eof = 0;
+				kisa_bekle_ms(10);
+			}
+		} else if (r == 0 && biriken_piksel > 0) {
+			/* Boruda hâlâ aralıksız akış yoksa goz hasar paketi tamamlandı demektir */
+			struct pollfd gpfd;
+			gpfd.fd = goz_ok.fd;
+			gpfd.events = POLLIN;
+			gpfd.revents = 0;
+			if (poll(&gpfd, 1, 5) == 0) {
+				kare_tetikle = 1;
+			}
+		}
+
+		if (kare_tetikle) {
+			echo_zaman simdi;
+			int64_t pts_ms;
+
+			/* Göz karesini değerlendirmeden hemen önce gelen son El olaylarını da işle */
+			el_kuyrugunu_isle(&el_kuyruk, &p1, &p2, &bolumler, baslangic_tekduze,
+					  w, h, &son_tik_var, &son_tik_x, &son_tik_y, &pencere_degisti);
+
+			simdi = echo_zaman_simdi();
+			pts_ms = (int64_t)((simdi.tekduze_ns - baslangic_tekduze) / 1000000ULL);
+			if (pts_ms <= son_pts_ms) {
+				pts_ms = son_pts_ms + 1;
+			}
+			son_pts_ms = pts_ms;
+
+			son_pkt = echo_parca1_aktif_kareyi_degerlendir(&p1, &simdi);
+			biriken_piksel = 0;
+
+			if (son_pkt != NULL && (kare_no == 0 || !son_pkt->durgun || elle_kaydet)) {
+				const echo_zincir_halkasi *yeni_h = echo_parca2_gozlem_ekle(&p2, son_pkt);
+				elle_kaydet = 0;
+
+				if (yeni_h != NULL) {
+					char bmetin[320];
+					if (p2.son_hatirlama.uyanan_sayisi > 0) {
+						snprintf(bmetin, sizeof(bmetin),
+							 "Hatırlama: Zincir #%llu uyandı (yakınlık %.3f) — %s",
+							 (unsigned long long)p2.son_hatirlama.uyananlar[0].zincir_no,
+							 p2.son_hatirlama.uyananlar[0].ham_yakinlik_derecesi,
+							 simdi.insan_zamani);
+						bolum_ekle(&bolumler, pts_ms, bmetin);
+					} else if (!son_pkt->durgun) {
+						snprintf(bmetin, sizeof(bmetin),
+							 "Halka #%llu (%zu değişen parça) — %s",
+							 (unsigned long long)yeni_h->halka_no,
+							 son_pkt->degisen_parca_sayisi,
+							 simdi.insan_zamani);
+						bolum_ekle(&bolumler, pts_ms, bmetin);
 					}
-					satir_bas = nl + 1;
-				}
-				el_tampon_uzun = strlen(satir_bas);
-				if (el_tampon_uzun > 0 && satir_bas != el_tampon) {
-					memmove(el_tampon, satir_bas, el_tampon_uzun);
 				}
 			}
-		}
 
-		if (x11_kare_yakala(dpy, root, &yakalayici, &tam_kare, bgra) != 0) {
-			fprintf(stderr, "echo Parça 2: ekran karesi okunamadı\n");
-			break;
-		}
-		kendi_pencereyi_maskele(dpy, root, pencere, &tam_kare,
-					&pen_x, &pen_y, &pen_w, &pen_h);
-		simdi = echo_zaman_simdi();
-
-		pts_ms = (int64_t)((simdi.tekduze_ns - baslangic_tekduze) / 1000000ULL);
-		if (kare_no > 0 && pts_ms <= son_pts_ms) {
-			pts_ms = son_pts_ms + 1;
-		}
-		son_pts_ms = pts_ms;
-
-		/* Parça 1: gerçek 1920x1200 kareyi değerlendir */
-		son_pkt = echo_parca1_kare_degerlendir(&p1, &tam_kare, &simdi);
-
-		/*
-		 * Parça 2: ilk sahne, gerçek görsel değişim, hareket veya elle kayıt
-		 * anında gerçek algı paketini canlı zincire ekle (sabit süre penceresi yok).
-		 */
-		if (son_pkt != NULL &&
-		    (kare_no == 0 || !son_pkt->durgun || elle_kaydet)) {
-			const echo_zincir_halkasi *yeni_h = echo_parca2_gozlem_ekle(&p2, son_pkt);
-			elle_kaydet = 0;
-
-			if (yeni_h != NULL) {
-				char bmetin[320];
-				if (p2.son_hatirlama.uyanan_sayisi > 0) {
-					snprintf(bmetin, sizeof(bmetin),
-						 "Hatırlama: Zincir #%llu uyandı (yakınlık %.3f) — %s",
-						 (unsigned long long)p2.son_hatirlama.uyananlar[0].zincir_no,
-						 p2.son_hatirlama.uyananlar[0].ham_yakinlik_derecesi,
-						 simdi.insan_zamani);
-					bolum_ekle(&bolumler, pts_ms, bmetin);
-				} else if (!son_pkt->durgun) {
-					snprintf(bmetin, sizeof(bmetin),
-						 "Halka #%llu (%zu değişen parça) — %s",
-						 (unsigned long long)yeni_h->halka_no,
-						 son_pkt->degisen_parca_sayisi,
-						 simdi.insan_zamani);
-					bolum_ekle(&bolumler, pts_ms, bmetin);
-				}
+			rgb24_to_bgra32(&p1.aktif_kare, onizleme_bgra);
+			canli_zincir_paneli_ciz(tuval_cr, (double)tuval_g, (double)tuval_y,
+						w, h, onizleme_bgra, &p2, son_pkt,
+						son_tik_var, son_tik_x, son_tik_y);
+			cairo_surface_flush(tuval_yuzey);
+			if (win_cr != NULL) {
+				cairo_set_source_surface(win_cr, tuval_yuzey, 0.0, 0.0);
+				cairo_paint(win_cr);
+				cairo_surface_flush(win_surface);
+				XFlush(dpy);
 			}
-		} else if (bu_karede_hareket_geldi) {
-			char bmetin[320];
-			snprintf(bmetin, sizeof(bmetin),
-				 "El hareketi kaydedildi — %s | Makine zamanı: %llu ns",
-				 simdi.insan_zamani, (unsigned long long)simdi.makine_ns);
-			bolum_ekle(&bolumler, pts_ms, bmetin);
+			if (video_etkin) {
+				(void)video_kare_yaz(&vk,
+						     cairo_image_surface_get_data(tuval_yuzey),
+						     cairo_image_surface_get_stride(tuval_yuzey),
+						     pts_ms);
+			}
+			son_cizim_tekduze = simdi.tekduze_ns;
+			kare_no++;
+			if (r < 0 && goz_ok.eof) {
+				break;
+			}
+			continue;
 		}
 
-		if (win_cr != NULL) {
-			canli_zincir_paneli_ciz(win_cr, 0.0, 0.0,
-						(double)pencere_g, (double)pencere_y,
-						w, h, bgra, &p2, son_pkt,
-						son_tik_var, son_tik_x, son_tik_y, 1);
-			cairo_surface_flush(win_surface);
-			XFlush(dpy);
-		}
+		/* Göz durgunken El hareketi veya pencere olayı geldiyse arayüzü ve videoyu yenile */
+		{
+			echo_zaman simdi = echo_zaman_simdi();
+			int sure_doldu = ((simdi.tekduze_ns - son_cizim_tekduze) >= 50000000ULL);
+			if (pencere_degisti || sure_doldu) {
+				int64_t pts_ms = (int64_t)((simdi.tekduze_ns - baslangic_tekduze) / 1000000ULL);
+				if (pts_ms <= son_pts_ms) {
+					pts_ms = son_pts_ms + 1;
+				}
+				son_pts_ms = pts_ms;
 
-		if (video_etkin) {
-			(void)video_kare_yaz(&vk, bgra, w * 4, pts_ms);
+				canli_zincir_paneli_ciz(tuval_cr, (double)tuval_g, (double)tuval_y,
+							w, h, onizleme_bgra, &p2, son_pkt,
+							son_tik_var, son_tik_x, son_tik_y);
+				cairo_surface_flush(tuval_yuzey);
+				if (win_cr != NULL) {
+					cairo_set_source_surface(win_cr, tuval_yuzey, 0.0, 0.0);
+					cairo_paint(win_cr);
+					cairo_surface_flush(win_surface);
+					XFlush(dpy);
+				}
+				if (video_etkin) {
+					(void)video_kare_yaz(&vk,
+							     cairo_image_surface_get_data(tuval_yuzey),
+							     cairo_image_surface_get_stride(tuval_yuzey),
+							     pts_ms);
+				}
+				son_cizim_tekduze = simdi.tekduze_ns;
+			} else {
+				struct pollfd pfds[2];
+				nfds_t nfds = 0;
+				pfds[nfds].fd = goz_ok.fd;
+				pfds[nfds].events = POLLIN;
+				pfds[nfds].revents = 0;
+				nfds++;
+				if (dpy != NULL) {
+					pfds[nfds].fd = ConnectionNumber(dpy);
+					pfds[nfds].events = POLLIN;
+					pfds[nfds].revents = 0;
+					nfds++;
+				}
+				(void)poll(pfds, nfds, 15);
+			}
 		}
+	}
 
-		kare_no++;
-		kisa_bekle_ms(35);
+	/* Önce gerçek zamanlı El iş parçacığını temizce durdur ve kalan son hareketleri işle */
+	atomic_store(&goz_bitti, 1);
+	atomic_store(&g_zincir_durdur, 1);
+	if (el_ip_basladi) {
+		(void)pthread_join(el_ip, NULL);
+		el_ip_basladi = 0;
+	}
+	{
+		int dummy = 0;
+		el_kuyrugunu_isle(&el_kuyruk, &p1, &p2, &bolumler, baslangic_tekduze,
+				  w, h, &son_tik_var, &son_tik_x, &son_tik_y, &dummy);
 	}
 
 	/* Oturum sonu Türkçe özet */
@@ -1690,24 +1623,34 @@ int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar)
 		fprintf(stdout, "\nCanlı doğrulama videosu kaydedildi: %s (toplam %zu zaman damgalı bölüm)\n",
 			video_yolu, bolumler.sayi);
 	}
+	hata = 0;
 
 temizle:
+	atomic_store(&goz_bitti, 1);
+	atomic_store(&g_zincir_durdur, 1);
+	if (el_ip_basladi) {
+		(void)pthread_join(el_ip, NULL);
+	}
+	if (kuyruk_hazir) {
+		el_kuyruk_yoket(&el_kuyruk);
+	}
+	if (goz_ok_hazir) {
+		goz_okuyucu_yoket(&goz_ok);
+	}
 	if (rapor != NULL) fclose(rapor);
 	if (el_fd >= 0) close(el_fd);
-	x11_yakalayici_kapat(dpy, &yakalayici);
-	if (tahta_cr != NULL) cairo_destroy(tahta_cr);
-	if (tahta_surface != NULL) cairo_surface_destroy(tahta_surface);
-	if (tahta_pencere != 0 && dpy != NULL) XDestroyWindow(dpy, tahta_pencere);
+	if (goz_acildi) close(goz_fd);
+	if (tuval_cr != NULL) cairo_destroy(tuval_cr);
+	if (tuval_yuzey != NULL) cairo_surface_destroy(tuval_yuzey);
 	if (win_cr != NULL) cairo_destroy(win_cr);
 	if (win_surface != NULL) cairo_surface_destroy(win_surface);
 	if (pencere != 0 && dpy != NULL) XDestroyWindow(dpy, pencere);
 	free(bolumler.ogeler);
-	free(bgra);
+	free(onizleme_bgra);
 	echo_parca2_yoket(&p2);
 	echo_parca1_yoket(&p1);
-	echo_kare_yoket(&tam_kare);
 	if (dpy != NULL) {
 		XCloseDisplay(dpy);
 	}
-	return 0;
+	return hata;
 }

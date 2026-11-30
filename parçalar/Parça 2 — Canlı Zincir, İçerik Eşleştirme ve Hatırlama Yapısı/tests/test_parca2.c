@@ -127,7 +127,7 @@ static void test_zaman_hizalama_ve_sira_disi_varis(void)
 	assert(pkt1 != NULL);
 	assert(echo_parca2_gozlem_ekle(&p2, pkt1) != NULL);
 
-	/* Şimdi gecikmeli olarak El -> Sinaps -> Parça 2 sinyali ulaşsın */
+	/* Şimdi gecikmeli olarak El -> Sinaps -> ML sinyali ulaşsın */
 	h_el = echo_parca2_el_hareketi_ekle(&p2, &el, &z_el);
 	assert(h_el != NULL);
 
@@ -676,12 +676,13 @@ static void test_ayni_sahnede_evet_hayir_ayrismasi(void)
 		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
 	}
 
-	/* İki ayrı zincir kurulmuş ve hareketler birbirine karışmamış olmalı */
+	/* İki ayrı zincir kurulmuş, sahte kopya halka üretilmemiş ve hareketler karışmamış olmalı */
 	assert(p2.zincir_sayisi == 2);
+	assert(p2.zaman_cizgisi_sayisi == 8);
 	assert(p2.zincirler[0].halkalar[1].hareket.a == 50);
-	assert(p2.zincirler[1].halkalar[1].hareket.a == 180);
+	assert(p2.zincirler[1].halkalar[0].hareket.a == 180);
 
-	/* Aynı S0'da tekrar Evet hareketi geldiğinde Zincir #1 (Evet) en üstte uyanmalı */
+	/* Aynı S0'da tekrar Evet hareketi geldiğinde yalnızca Zincir #1 (Evet) uyanmalı */
 	{
 		echo_zaman z8 = zaman_yap(taban.makine_ns, 2000000000ULL);
 		echo_zaman z9 = zaman_yap(taban.makine_ns, 2050000000ULL);
@@ -693,11 +694,11 @@ static void test_ayni_sahnede_evet_hayir_ayrismasi(void)
 		assert(echo_parca2_el_hareketi_ekle(&p2, &evet_konum, &z9) != NULL);
 		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z10) != NULL);
 
-		assert(p2.son_hatirlama.uyanan_sayisi >= 1);
+		assert(p2.son_hatirlama.uyanan_sayisi == 1);
 		assert(p2.son_hatirlama.uyananlar[0].zincir_no == 1ULL);
 	}
 
-	/* Aynı S0'da tekrar Hayır hareketi geldiğinde Zincir #2 (Hayır) en üstte uyanmalı */
+	/* Aynı S0'da tekrar Hayır hareketi geldiğinde yalnızca Zincir #2 (Hayır) uyanmalı */
 	{
 		echo_zaman z11 = zaman_yap(taban.makine_ns, 3000000000ULL);
 		echo_zaman z12 = zaman_yap(taban.makine_ns, 3050000000ULL);
@@ -709,7 +710,7 @@ static void test_ayni_sahnede_evet_hayir_ayrismasi(void)
 		assert(echo_parca2_el_hareketi_ekle(&p2, &hayir_konum, &z12) != NULL);
 		assert(echo_parca2_el_hareketi_ekle(&p2, &sol_tik, &z13) != NULL);
 
-		assert(p2.son_hatirlama.uyanan_sayisi >= 1);
+		assert(p2.son_hatirlama.uyanan_sayisi == 1);
 		assert(p2.son_hatirlama.uyananlar[0].zincir_no == 2ULL);
 	}
 
@@ -765,6 +766,82 @@ static void test_coklu_zincir_sifir_silme(void)
 	echo_parca1_yoket(&p1);
 }
 
+/*
+ * Kriter 2c: Eşit parlaklık, eşit kenar enerjisi ve eşit kontrasta sahip fakat
+ * 90 derece farklı yönlü (yatay vs dikey şerit) değişen parçaların aynı gözlemde
+ * önbellek çarpışması olmadan tam doğrulukla ayrıştığını doğrular.
+ */
+static void test_yon_farkli_ozdes_enerjili_parca_ayrimi(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare bos;
+	echo_kare gecmis_yatay;
+	echo_kare yeni_iki_parca;
+	echo_zaman taban = echo_zaman_simdi();
+	echo_zaman z0 = zaman_yap(taban.makine_ns, 0ULL);
+	echo_zaman z1 = zaman_yap(taban.makine_ns, 10000000ULL);
+	echo_zaman z2 = zaman_yap(taban.makine_ns, 20000000ULL);
+	echo_zaman z3 = zaman_yap(taban.makine_ns, 30000000ULL);
+	const echo_algi_paketi *pkt;
+	const echo_zincir_halkasi *h_yeni;
+	size_t ei;
+	int yatay_eslesme_bulundu = 0;
+
+	assert(echo_parca1_baslat(&p1, 96, 64, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&bos, 96, 64) == 0);
+	assert(echo_kare_olustur(&gecmis_yatay, 96, 64) == 0);
+	assert(echo_kare_olustur(&yeni_iki_parca, 96, 64) == 0);
+
+	dikdortgen_boya(&bos, 0, 0, 96, 64, 20, 20, 20);
+	dikdortgen_boya(&gecmis_yatay, 0, 0, 96, 64, 20, 20, 20);
+	yatay_serit_ciz(&gecmis_yatay, 8, 8, 24, 24, 4);
+
+	/* Yeni karede: 1. parça dikey şerit, 2. parça geçmişle özdeş yatay şerit */
+	dikdortgen_boya(&yeni_iki_parca, 0, 0, 96, 64, 20, 20, 20);
+	dikey_serit_ciz(&yeni_iki_parca, 8, 8, 24, 24, 4);
+	yatay_serit_ciz(&yeni_iki_parca, 56, 8, 24, 24, 4);
+
+	/* 1. Boş sahne -> 2. Yalnızca yatay şerit belirdi */
+	pkt = echo_parca1_kare_degerlendir(&p1, &bos, &z0);
+	assert(pkt != NULL && echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+	pkt = echo_parca1_kare_degerlendir(&p1, &gecmis_yatay, &z1);
+	assert(pkt != NULL && pkt->degisen_parca_sayisi == 1);
+	assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+	/* 3. Tekrar boş sahne -> 4. Aynı karede önce dikey, sonra yatay şerit */
+	pkt = echo_parca1_kare_degerlendir(&p1, &bos, &z2);
+	assert(pkt != NULL && echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+	pkt = echo_parca1_kare_degerlendir(&p1, &yeni_iki_parca, &z3);
+	assert(pkt != NULL && pkt->degisen_parca_sayisi == 2);
+	h_yeni = echo_parca2_gozlem_ekle(&p2, pkt);
+	assert(h_yeni != NULL);
+
+	/* Halka #2 (geçmiş yatay şerit) ile 2. parçanın (yatay şerit) tam 1.0 örtüşmesi yakalanmalı */
+	for (ei = 0; ei < h_yeni->eslesme_sayisi; ei++) {
+		const echo_halka_eslesme *es = &h_yeni->eslesmeler[ei];
+		if (es->gecmis_halka_no == 2ULL) {
+			assert(es->parca_karsilastirildi == 1);
+			assert(es->en_yakin_parca_olcusu.icerik_ortustu == 1);
+			assert(es->en_yakin_parca_olcusu.ham_yakinlik_derecesi > 0.999);
+			assert(es->en_yakin_parca_olcusu.ham_fark.yon_benzerligi > 0.999);
+			/* 1. parça (dikey) örtüşmediği için ortalama 1.0'dan kesinlikle düşük olmalı */
+			assert(es->tum_parcalar_ortalama_yakinlik < 0.99);
+			yatay_eslesme_bulundu = 1;
+		}
+	}
+	assert(yatay_eslesme_bulundu == 1);
+
+	echo_kare_yoket(&yeni_iki_parca);
+	echo_kare_yoket(&gecmis_yatay);
+	echo_kare_yoket(&bos);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
 int main(void)
 {
 	test_zaman_hizalama_ve_sira_disi_varis();
@@ -775,6 +852,8 @@ int main(void)
 	printf("  [GEÇTİ] Kriter 2 : Aynı sahnede iki farklı hareketin ayrışması (Evet / Hayır testi)\n");
 	test_sabit_esiksiz_icerik_eslestirme();
 	printf("  [GEÇTİ] Kriter 2b: Sabit eşiksiz içerik eşleştirme (kesmesiz tüm geçmiş halkalar)\n");
+	test_yon_farkli_ozdes_enerjili_parca_ayrimi();
+	printf("  [GEÇTİ] Kriter 2c: Yön-farklı özdeş-enerjili parça önbellek ayrımı doğrulaması\n");
 	test_cok_adimli_zincir_ve_geriye_donuk_zenginlestirme();
 	printf("  [GEÇTİ] Kriter 3-4: 1920x1200 çok adımlı zincir (köşe tık -> ortada değişim -> kaybolma) ve geriye dönük zenginleştirme\n");
 	test_silmesiz_hatirlama_ve_hatirlamama();

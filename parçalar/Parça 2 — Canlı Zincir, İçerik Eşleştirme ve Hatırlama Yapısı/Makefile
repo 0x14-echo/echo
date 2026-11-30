@@ -1,11 +1,11 @@
 # echo Parça 2 — Canlı Zincir, İçerik Eşleştirme ve Hatırlama Yapısı
 CC      := gcc
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -D_POSIX_C_SOURCE=200809L
+CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -pthread -D_POSIX_C_SOURCE=200809L
 ASAN_FL := -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
 
-PKGS    := x11 xext xfixes xi cairo libavformat libavcodec libswscale libavutil
+PKGS    := x11 cairo libavformat libavcodec libswscale libavutil
 PKG_CF  := $(shell pkg-config --cflags $(PKGS))
-PKG_LD  := $(shell pkg-config --libs $(PKGS)) -lm
+PKG_LD  := $(shell pkg-config --libs $(PKGS)) -lm -pthread
 
 PARCA1_SRC := ../Parça 1 — Ham Görsel Algı, Değişim Çıkarıcı ve Eylem Sonrası Karşılaştırıcı/src
 INC_FL     := -I"$(PARCA1_SRC)" -Isrc

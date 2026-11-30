@@ -35,18 +35,18 @@ static const char *akis_adi_turkce(echo_akis_modu mod)
 {
 	return (mod == ECHO_AKIS_SERBEST)
 		? "Serbest mod (her parça kendi başına akış olabilir)"
-		: "Standart akış (Göz -> Sinaps -> Parça 1 -> Parça 2, El -> Sinaps -> Parça 2)";
+		: "Standart akış (Göz -> Sinaps -> ML, El -> Sinaps -> ML, ML -> Sinaps -> El)";
 }
 
 static const char *kanal_adi_turkce(echo_kanal_turu kanal)
 {
 	switch (kanal) {
 	case ECHO_KANAL_GOZ:
-		return "Göz -> Sinaps -> Parça 1 -> Parça 2";
+		return "Göz -> Sinaps -> ML";
 	case ECHO_KANAL_EL:
-		return "El -> Sinaps -> Parça 2";
+		return "El -> Sinaps -> ML";
 	case ECHO_KANAL_TEPKI:
-		return "Tepki çıkış yolu";
+		return "ML -> Sinaps -> El";
 	default:
 		return "Bilinmeyen kanal";
 	}

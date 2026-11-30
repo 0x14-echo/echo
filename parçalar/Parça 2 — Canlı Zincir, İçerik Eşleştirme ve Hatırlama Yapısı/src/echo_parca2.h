@@ -11,14 +11,16 @@
  * ============================================================================
  * KALICI MİMARİ NOT — AKIŞ KURALI VE AÇIK UÇLU SERBEST MOD
  * ============================================================================
- * 1. Standart Akış (ECHO_AKIS_STANDART):
- *      - Görsel yol  : Göz -> Sinaps -> Parça 1 -> Parça 2
- *      - Hareket yolu: El  -> Sinaps -> Parça 2 (yolda birleştirilmeden ayrı
+ * 1. Standart Akış (ECHO_AKIS_STANDART — echo_parca1.h ile birebir uyumlu):
+ *      - Görsel yol  : Göz -> Sinaps -> ML (echo)
+ *      - Hareket yolu: El  -> Sinaps -> ML (echo) (yolda birleştirilmeden ayrı
  *                      ham sinyal olarak ulaşır)
- *      - Parça 2, Parça 1'in ürettiği gerçek gözlem paketlerini
- *        (Genel sahne içeriği, Değişen parçalar, Eylem öncesiyle karşılaştırma,
- *        Makine zamanı, İnsan zamanı) ve El'den ayrı gelen ham hareketleri
- *        kendi Makine zamanı değerleriyle aynı zaman çizgisinde hizalar.
+ *      - Tepki yolu  : ML (echo) -> Sinaps -> El
+ *      - ML (echo) içinde Parça 1 (ham görsel algı) ürettiği gerçek gözlem
+ *        paketlerini (Genel sahne içeriği, Değişen parçalar, Eylem öncesiyle
+ *        karşılaştırma, Makine zamanı, İnsan zamanı) ve ayrı gelen ham hareket
+ *        sinyallerini Parça 2'ye aktarır; Parça 2 ikisini kendi Makine zamanı
+ *        değerleriyle aynı zaman çizgisinde hizalar.
  *
  * 2. Serbest Mod (ECHO_AKIS_SERBEST):
  *      - İleride bu standart akışın yanında, her parçanın kendi başına bağımsız
@@ -56,8 +58,8 @@
 /* ----------------------------------------------------- halka ve olay türleri */
 
 typedef enum echo_halka_turu {
-	ECHO_HALKA_GOZLEM = 1,   /* Parça 1'den gelen gerçek algı paketi */
-	ECHO_HALKA_HAREKET = 2   /* El -> Sinaps -> Parça 2 ayrı ham hareketi */
+	ECHO_HALKA_GOZLEM = 1,   /* Göz -> Sinaps -> ML (Parça 1 algı paketi) */
+	ECHO_HALKA_HAREKET = 2   /* El  -> Sinaps -> ML (ayrı ham hareket) */
 } echo_halka_turu;
 
 /* ------------------------------------------- sabit eşiksiz içerik eşleştirme */
@@ -92,6 +94,7 @@ typedef struct echo_halka_eslesme {
 	size_t simdiki_parca_indisi;
 	size_t gecmis_parca_indisi;
 	echo_yakinlik_olcusu en_yakin_parca_olcusu;
+	double tum_parcalar_ortalama_yakinlik; /* Tüm değişen parçaların eşit ortalaması */
 
 	double birlesik_ham_yakinlik; /* Kesilmeden korunan ham yakınlık derecesi */
 	int baglam_ortustu;           /* 1 ise sıfır-eşiksiz gerçek içerik örtüşmesi var */
@@ -105,6 +108,7 @@ typedef struct echo_halka_eslesme {
  */
 typedef struct echo_zenginlestirme_kaydi {
 	uint64_t kaynak_gozlem_halka_no;    /* Bu sonucu üreten sonraki gözlem halkası */
+	size_t kaynak_zincir_indisi;        /* Kaynak gözlem halkasının bulunduğu zincir */
 	size_t kaynak_halka_indisi;
 	echo_zaman gozlem_zamani;           /* Makine zamanı + İnsan zamanı */
 	uint64_t eylemden_gecen_ns;         /* Eylem anından bu gözleme geçen ham süre (ns) */
@@ -172,6 +176,11 @@ typedef struct echo_deneyim_zinciri {
 
 	echo_zaman baslangic_zamani;        /* İlk halkanın Makine + İnsan zamanı */
 	echo_zaman son_guncelleme_zamani;   /* Son halkanın Makine + İnsan zamanı */
+
+	/* Aynı başlangıç sahnesinden dallanan zincirde önceki gerçek başlangıç halkasına salt-okunur bağ */
+	int baslangic_baglam_halka_var;
+	size_t baslangic_baglam_zincir_indisi;
+	size_t baslangic_baglam_halka_indisi;
 
 	echo_zincir_halkasi *halkalar;      /* Kronolojik zaman çizgisi (budamasız) */
 	size_t halka_sayisi;
@@ -297,7 +306,7 @@ const echo_zincir_halkasi *echo_parca2_gozlem_ekle(echo_parca2_motor *m,
 						   const echo_algi_paketi *paket);
 
 /*
- * El -> Sinaps -> Parça 2 kanalından ayrı gelen ham hareket sinyalini kendi
+ * El -> Sinaps -> ML kanalından ayrı gelen ham hareket sinyalini kendi
  * Makine zamanı ile zaman çizgisine yerleştirir.
  */
 const echo_zincir_halkasi *echo_parca2_el_hareketi_ekle(echo_parca2_motor *m,
@@ -330,13 +339,15 @@ void echo_parca2_durum_yazdir(const echo_parca2_motor *m, FILE *cikti);
 /* ----------------------------------------- zorunlu doğrulama: --test-zincir */
 
 typedef struct echo_test_zincir_ayar {
+	int32_t ekran_genislik;     /* Göz retina genişliği (varsayılan: 1920) */
+	int32_t ekran_yukseklik;    /* Göz retina yüksekliği (varsayılan: 1200) */
 	int32_t kare_sayisi;        /* 0 ise kullanıcı Q/Esc/Ctrl+C basana kadar canlı çalışır */
 	echo_akis_modu akis_modu;   /* Varsayılan: ECHO_AKIS_STANDART */
 	const char *video_yolu;     /* MP4 kayıt dosyası (varsayılan: parca2_test_zincir.mp4) */
-	const char *el_kanal_yolu;  /* Gerçek El -> Sinaps -> Parça 2 ham hareket kanalı (opsiyonel) */
+	const char *goz_kanal_yolu; /* Göz -> Sinaps -> ML ham piksel kanalı (NULL = standart girdi) */
+	const char *el_kanal_yolu;  /* El  -> Sinaps -> ML ayrı ham hareket kanalı (opsiyonel) */
 	const char *rapor_yolu;     /* Opsiyonel: özet raporun yazılacağı dosya */
 	int pencere_ac;             /* 1 ise ekranda Always-On-Top canlı X11/Cairo penceresi açar */
-	int canli_senaryo;          /* 1 ise ekranda gerçek X11 etkileşim tahtasıyla canlı senaryoları oynatır */
 } echo_test_zincir_ayar;
 
 int echo_test_zincir_calistir(const echo_test_zincir_ayar *ayar);
