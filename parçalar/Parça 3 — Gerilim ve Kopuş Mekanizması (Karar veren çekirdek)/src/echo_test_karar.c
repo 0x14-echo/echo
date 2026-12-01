@@ -1146,7 +1146,7 @@ static void karar_ekrani_ciz(cairo_t *cr,
 				echo_el_olay_metin(&son_k->secilen_hareket, hmetin, sizeof(hmetin));
 				snprintf(satir, sizeof(satir),
 					 "Seçilen hareket: %s  (%%%.1f)",
-					 hmetin, son_k->secilen_cekis_payi * 100.0);
+					 hmetin, son_k->secilen_olasilik * 100.0);
 			} else {
 				snprintf(satir, sizeof(satir),
 					 "Seçilen hareket: Dal ağacı işlemi");
@@ -1185,10 +1185,10 @@ static void karar_ekrani_ciz(cairo_t *cr,
 			    son_k->durum == ECHO_KARAR_ENKAZDAN_DENEME) {
 				cairo_set_source_rgb(cr, 0.72, 0.84, 0.94);
 				snprintf(satir, sizeof(satir),
-					 "Durgunluk ritmi: %llu ardışık boş adım | Geçmiş ort: %.2f | Gerilim: %%%.1f",
+					 "Durgunluk ritmi: %llu ardışık boş adım | Geçmiş ort: %.2f | Kopuş ihtimali: %%%.1f",
 					 (unsigned long long)son_k->anlik_ardisik_bos_adim,
 					 son_k->gecmis_ortalama_bos_adim,
-					 son_k->goreli_gerilim * 100.0);
+					 son_k->goreli_kopma_olasiligi * 100.0);
 				cairo_move_to(cr, lx, y_im);
 				cairo_show_text(cr, satir);
 				y_im += 20.0;
@@ -1298,7 +1298,7 @@ static void karar_ekrani_ciz(cairo_t *cr,
 				cairo_set_font_size(cr, 11.5);
 				cairo_set_source_rgb(cr, 0.70, 0.84, 0.96);
 				snprintf(satir, sizeof(satir),
-					 "Gerilim ve doygunluk aday dağılımı (%zu aday; sıfıra kilitlenen yok):",
+					 "Olasılıksal aday dağılımı (%zu aday; sıfıra kilitlenen yok):",
 					 son_k->aday_sayisi);
 				cairo_move_to(cr, lx, y_im);
 				cairo_show_text(cr, satir);
@@ -1320,7 +1320,7 @@ static void karar_ekrani_ciz(cairo_t *cr,
 					cairo_set_source_rgb(cr, 0.11, 0.15, 0.21);
 					cairo_fill(cr);
 
-					dolgu_w = cubuk_w * a->cekis_payi;
+					dolgu_w = cubuk_w * a->secim_olasiligi;
 					if (dolgu_w < 4.0) dolgu_w = 4.0;
 					yuvarlak_kutu(cr, lx, y_im, dolgu_w, 22.0, 4.0);
 					if (secili) {
@@ -1352,7 +1352,7 @@ static void karar_ekrani_ciz(cairo_t *cr,
 						 secili ? "► " : "  ",
 						 koken_etiketi(a->koken),
 						 hmetin,
-						 a->cekis_payi * 100.0);
+						 a->secim_olasiligi * 100.0);
 					cairo_move_to(cr, lx + 6.0, y_im + 15.0);
 					cairo_show_text(cr, satir);
 					y_im += 26.0;

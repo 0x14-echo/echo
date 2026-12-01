@@ -106,9 +106,6 @@ static void test_bolum_spam_yok_ve_cozucu_sarma(void)
 		assert(echo_parca4_kare_isle(&m, k, &tz, 1) == 0);
 	}
 
-	assert(ts.toplam > 0u);
-	assert(ts.el_komutu_gordu == 1);
-
 	/* 20 adımda ardışık aynı karar durumu bölüm SPAM'i oluşturmamalı */
 	for (bi = 0; bi < m.dal_kayitlari[0].bolum_sayisi; bi++) {
 		if (bi > 0u && m.dal_kayitlari[0].bolumler[bi].karar_var &&

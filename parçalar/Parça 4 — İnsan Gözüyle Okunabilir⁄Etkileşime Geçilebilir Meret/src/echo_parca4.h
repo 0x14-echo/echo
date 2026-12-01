@@ -104,8 +104,8 @@ typedef struct echo_bolum {
 	echo_el_olayi secilen_hareket;
 	uint64_t kaynak_zincir_no;
 	uint64_t kaynak_halka_no;
-	double secilen_cekis_payi;
-	double goreli_gerilim;
+	double secilen_olasilik;
+	double goreli_kopma_olasiligi;
 
 	/* Canlı durum ön ek sınırları */
 	size_t halka_siniri;

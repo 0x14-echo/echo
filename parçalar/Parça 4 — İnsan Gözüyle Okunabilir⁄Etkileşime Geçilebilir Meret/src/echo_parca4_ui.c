@@ -154,7 +154,7 @@ typedef struct ui_bolum_kopya {
 typedef struct ui_aday_kopya {
 	char hareket[96];
 	char koken[32];
-	double cekis_payi;
+	double olasilik;
 } ui_aday_kopya;
 
 typedef struct ui_dal_kopya {
@@ -610,7 +610,7 @@ static void motordan_durum_ve_kare_al(echo_parca4_motor *m, ui_durum *u, double 
 					 (a->koken == ECHO_ADAY_HATIRLANAN_YOL) ? "Hatırlanan"
 					 : ((a->koken == ECHO_ADAY_ENKAZDAN) ? "Enkaz"
 					    : ((a->koken == ECHO_ADAY_KOPUS_TURU) ? "Kopuş" : "Keşif")));
-				g->adaylar[ai].cekis_payi = a->cekis_payi;
+				g->adaylar[ai].olasilik = a->secim_olasiligi;
 			}
 			g->aday_sayisi = n;
 		}
@@ -1480,8 +1480,8 @@ static void sahne_ciz(cairo_t *cr, ui_durum *u)
 			cairo_fill(cr);
 			metin_ciz(cr, u->f_kucuk, ust ? R_MUREKKEP : R_SOLUK,
 				  rx + 6.0, y + 4.0, rw - 12.0, PANGO_ALIGN_LEFT,
-				  u->ayrinti_acik ? "▾ Ayrıntılar (Makine zamanı & çekiş)"
-						  : "▸ Ayrıntılar (Makine zamanı & çekiş)");
+				  u->ayrinti_acik ? "▾ Ayrıntılar (Makine zamanı & olasılıklar)"
+						  : "▸ Ayrıntılar (Makine zamanı & olasılıklar)");
 		}
 		y += 28.0;
 
@@ -1498,7 +1498,7 @@ static void sahne_ciz(cairo_t *cr, ui_durum *u)
 				size_t n = (g->aday_sayisi < 3u) ? g->aday_sayisi : 3u;
 				for (ai = 0; ai < n; ai++) {
 					char sat[128];
-					double oran = g->adaylar[ai].cekis_payi;
+					double oran = g->adaylar[ai].olasilik;
 					if (oran < 0.02) oran = 0.02;
 					if (oran > 1.0) oran = 1.0;
 					yuvarlak_kutu(cr, rx + 6.0, y, rw - 12.0, 19.0, 4.0);
@@ -1509,7 +1509,7 @@ static void sahne_ciz(cairo_t *cr, ui_durum *u)
 					cairo_fill(cr);
 					snprintf(sat, sizeof(sat), "[%s] %s · %%%.0f",
 						 g->adaylar[ai].koken, g->adaylar[ai].hareket,
-						 g->adaylar[ai].cekis_payi * 100.0);
+						 g->adaylar[ai].olasilik * 100.0);
 					metin_ciz(cr, u->f_kucuk, R_IKINCIL, rx + 10.0, y + 2.0,
 						  rw - 20.0, PANGO_ALIGN_LEFT, sat);
 					y += 22.0;

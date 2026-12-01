@@ -1,49 +1,22 @@
 /*
- * echo_parca3.c — echo Parça 3 çekirdek motoru (PRNG'siz, sayaç tablosuz):
+ * echo_parca3.c — echo Parça 3 çekirdek motoru:
  *   1. Parça 2 uyanan zincirlerinden devam yollarını (SONRASINDA NE OLMUŞTU?) okuma
- *   2. Parça 1'in gerçek değişen bölgeleri ve yapısal köşe noktalarına dayalı
- *      görsel keşif ve kopuş hareketi üretimi (sıfır PRNG)
- *   3. Sabit eşiksiz, sistemin kendi geçmiş çözüm ritmine göreli Gerilim,
- *      Kopuş ve Enkazdan deneme
- *   4. Küresel sayaç tablosu ve genelleme varsayımı olmadan, yaşayan zincir
- *      rezonansı ve sahne-içi doygunluk yorgunluğuyla (tek cevaba kilitlenmeyen)
- *      dinamik çekiş seçimi
- *   5. Yapay anlık görüntü kimliği ve 2 dal sınırı olmadan sınırsız (N-yönlü)
- *      dallanma ve çoklu dal karıştırma (sıfır silme/budama)
- *   6. Açık uçlu Sinaps -> El tepki çıkışı ve Serbest mod uyumluluğu
+ *   2. Determinizmi kıran, sıfıra kilitlenmeyen dağılım-göreli olasılıksal seçim
+ *   3. Sabit eşiksiz, geçmiş ritme göreli kilitlenme/boş hareketten Kopuş ve
+ *      Enkazdan deneme
+ *   4. Yapay anlık görüntü kimliği olmadan, 2 dal sınırı olmadan sınırsız
+ *      (N-yönlü) dallanma ve çoklu dal karıştırma (sıfır silme/budama)
+ *   5. Açık uçlu Sinaps -> El tepki çıkışı ve Serbest mod uyumluluğu
+ *
+ * Kesin kurallar:
+ *   - Sabit eşik, sabit katsayı veya sabit zaman penceresi yoktur.
+ *   - Silme, budama, eleme, kapasite üst sınırı veya otomatik unutma yoktur.
+ *   - Hazır ML/RL kütüphanesi, ödül-ceza puanı veya yargı etiketi yoktur.
  */
 #include "echo_parca3.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Standart Linux evdev etkileşim tarama kodları (<linux/input-event-codes.h>) */
-static const int32_t ETKILESIM_TUS_KODLARI[] = {
-	28,  /* Enter */
-	57,  /* Boşluk */
-	15,  /* Sekme */
-	103, /* Yukarı ok */
-	108, /* Aşağı ok */
-	105, /* Sol ok */
-	106, /* Sağ ok */
-	14,  /* Geri sil */
-	104, /* Sayfa yukarı */
-	109  /* Sayfa aşağı */
-};
-
-static const size_t ETKILESIM_TUS_SAYISI =
-	sizeof(ETKILESIM_TUS_KODLARI) / sizeof(ETKILESIM_TUS_KODLARI[0]);
-
-static const echo_el_komut_turu TUM_MOTOR_TURLERI[4] = {
-	ECHO_EL_MOVE_ABS,
-	ECHO_EL_MOVE_REL,
-	ECHO_EL_BTN_DOWN,
-	ECHO_EL_KEY_DOWN
-};
-
-static const size_t TUM_MOTOR_TUR_SAYISI =
-	sizeof(TUM_MOTOR_TURLERI) / sizeof(TUM_MOTOR_TURLERI[0]);
 
 /* ----------------------------------------------------- genel yardımcılar */
 
@@ -97,44 +70,6 @@ static void hareket_metin_doldur(echo_el_olayi *olay)
 {
 	if (olay != NULL && olay->ham_metin[0] == '\0') {
 		echo_el_olay_metin(olay, olay->ham_metin, sizeof(olay->ham_metin));
-	}
-}
-
-static void dal_imlec_guncelle(const echo_parca3_motor *m,
-			       echo_dal *dal,
-			       const echo_el_olayi *olay)
-{
-	int32_t w;
-	int32_t h;
-
-	if (m == NULL || dal == NULL || olay == NULL) {
-		return;
-	}
-	w = (m->ekran_genislik > 0) ? m->ekran_genislik : 1920;
-	h = (m->ekran_yukseklik > 0) ? m->ekran_yukseklik : 1200;
-
-	if (olay->tur == ECHO_EL_MOVE_ABS) {
-		int32_t nx = olay->a;
-		int32_t ny = olay->b;
-		if (nx < 0) nx = 0;
-		if (ny < 0) ny = 0;
-		if (nx >= w) nx = w - 1;
-		if (ny >= h) ny = h - 1;
-		dal->son_imlec_x = nx;
-		dal->son_imlec_y = ny;
-		dal->imlec_biliniyor = 1;
-	} else if (olay->tur == ECHO_EL_MOVE_REL) {
-		int32_t bx = dal->imlec_biliniyor ? dal->son_imlec_x : (w / 2);
-		int32_t by = dal->imlec_biliniyor ? dal->son_imlec_y : (h / 2);
-		int64_t nx = (int64_t)bx + (int64_t)olay->a;
-		int64_t ny = (int64_t)by + (int64_t)olay->b;
-		if (nx < 0) nx = 0;
-		if (ny < 0) ny = 0;
-		if (nx >= w) nx = w - 1;
-		if (ny >= h) ny = h - 1;
-		dal->son_imlec_x = (int32_t)nx;
-		dal->son_imlec_y = (int32_t)ny;
-		dal->imlec_biliniyor = 1;
 	}
 }
 
@@ -419,10 +354,10 @@ static int parca2_zincirini_aktar(echo_parca2_motor *hedef,
 	return 0;
 }
 
-static void dal_ritmini_ekle(echo_dal *hedef, const echo_dal *kaynak)
+static int dal_egilimlerini_ekle(echo_dal *hedef, const echo_dal *kaynak)
 {
 	if (hedef == NULL || kaynak == NULL) {
-		return;
+		return -1;
 	}
 	hedef->ritim.tamamlanan_seri_sayisi += kaynak->ritim.tamamlanan_seri_sayisi;
 	hedef->ritim.toplam_seri_uzunlugu += kaynak->ritim.toplam_seri_uzunlugu;
@@ -430,6 +365,7 @@ static void dal_ritmini_ekle(echo_dal *hedef, const echo_dal *kaynak)
 	hedef->ritim.toplam_adim_sayisi += kaynak->ritim.toplam_adim_sayisi;
 	hedef->ritim.degisimli_adim_sayisi += kaynak->ritim.degisimli_adim_sayisi;
 	hedef->ritim.bos_adim_sayisi += kaynak->ritim.bos_adim_sayisi;
+	return 0;
 }
 
 /* ------------------------------------------- aday havuzu oluşturma & birleştirme */
@@ -449,41 +385,28 @@ static void aday_havuzu_yoket(aday_havuzu *h)
 	memset(h, 0, sizeof(*h));
 }
 
-static int havuzda_hareket_var_mi(const aday_havuzu *h, const echo_el_olayi *olay)
-{
-	size_t i;
-
-	if (h == NULL || olay == NULL) {
-		return 0;
-	}
-	for (i = 0; i < h->sayi; i++) {
-		if (hareket_ayni_mi(&h->ogeler[i].hareket, olay)) {
-			return 1;
-		}
-	}
-	return 0;
-}
-
 static int aday_havuzuna_ekle(aday_havuzu *h,
+			      const echo_dal *dal,
 			      const echo_el_olayi *hareket,
 			      echo_aday_kokeni koken,
 			      uint64_t kaynak_zincir_no,
 			      uint64_t kaynak_halka_no,
 			      uint64_t sonuc_halka_no,
 			      double degisim_orani,
-			      double ham_yakinlik,
-			      double gorsel_onem)
+			      double ham_yakinlik)
 {
 	size_t i;
 
+	(void)dal;
 	if (h == NULL || hareket == NULL || !hareket_baslangic_mi(hareket)) {
 		return 0;
 	}
 
-	/* Aynı hareket zaten havuzdaysa yaşayan zincir kanıtını birleştir */
+	/* Aynı hareket ve aynı köken sınıfı zaten varsa tekrar/değişim toplamını büyüt */
 	for (i = 0; i < h->sayi; i++) {
 		if (hareket_ayni_mi(&h->ogeler[i].hareket, hareket)) {
 			echo_karar_adayi *mevcut = &h->ogeler[i];
+			/* Hatırlanan yol öncelikli köken bilgisini koru */
 			if (koken == ECHO_ADAY_HATIRLANAN_YOL &&
 			    mevcut->koken != ECHO_ADAY_HATIRLANAN_YOL) {
 				mevcut->koken = koken;
@@ -491,8 +414,7 @@ static int aday_havuzuna_ekle(aday_havuzu *h,
 				mevcut->kaynak_halka_no = kaynak_halka_no;
 				mevcut->sonuc_halka_no = sonuc_halka_no;
 			} else if (koken == ECHO_ADAY_ENKAZDAN &&
-				   (mevcut->koken == ECHO_ADAY_KESIF ||
-				    mevcut->koken == ECHO_ADAY_KOPUS_TURU)) {
+				   mevcut->koken == ECHO_ADAY_KESIF) {
 				mevcut->koken = koken;
 				mevcut->kaynak_zincir_no = kaynak_zincir_no;
 				mevcut->kaynak_halka_no = kaynak_halka_no;
@@ -508,9 +430,6 @@ static int aday_havuzuna_ekle(aday_havuzu *h,
 				if (ham_yakinlik > mevcut->ham_yakinlik) {
 					mevcut->ham_yakinlik = ham_yakinlik;
 				}
-			}
-			if (gorsel_onem > mevcut->gorsel_onem) {
-				mevcut->gorsel_onem = gorsel_onem;
 			}
 			return 0;
 		}
@@ -540,156 +459,9 @@ static int aday_havuzuna_ekle(aday_havuzu *h,
 				    koken == ECHO_ADAY_ENKAZDAN) ? 1u : 0u;
 		a->gozlenen_degisim_orani = degisim_orani;
 		a->ham_yakinlik = ham_yakinlik;
-		a->gorsel_onem = gorsel_onem;
 	}
 	return 0;
 }
-
-/* --------------------------------- yaşayan karar geçmişinden doygunluk okuma */
-
-static size_t sahne_ici_hareket_tekrari(const echo_dal *dal, const echo_el_olayi *olay)
-{
-	size_t i;
-	size_t bas;
-	size_t say = 0u;
-
-	if (dal == NULL || olay == NULL) {
-		return 0u;
-	}
-	bas = (dal->son_degisim_karar_indisi <= dal->karar_sayisi)
-		? dal->son_degisim_karar_indisi : 0u;
-	for (i = bas; i < dal->karar_sayisi; i++) {
-		if (dal->kararlar[i].hareket_secildi &&
-		    hareket_ayni_mi(&dal->kararlar[i].secilen_hareket, olay)) {
-			say++;
-		}
-	}
-	return say;
-}
-
-static size_t toplam_hareket_tekrari(const echo_dal *dal, const echo_el_olayi *olay)
-{
-	size_t i;
-	size_t say = 0u;
-
-	if (dal == NULL || olay == NULL) {
-		return 0u;
-	}
-	for (i = 0; i < dal->karar_sayisi; i++) {
-		if (dal->kararlar[i].hareket_secildi &&
-		    hareket_ayni_mi(&dal->kararlar[i].secilen_hareket, olay)) {
-			say++;
-		}
-	}
-	return say;
-}
-
-static size_t sahne_ici_kesif_tur_tekrari(const echo_dal *dal, echo_el_komut_turu tur)
-{
-	size_t i;
-	size_t bas;
-	size_t say = 0u;
-
-	if (dal == NULL) {
-		return 0u;
-	}
-	bas = (dal->son_degisim_karar_indisi <= dal->karar_sayisi)
-		? dal->son_degisim_karar_indisi : 0u;
-	for (i = bas; i < dal->karar_sayisi; i++) {
-		const echo_karar_kaydi *k = &dal->kararlar[i];
-		if (k->hareket_secildi &&
-		    k->secilen_hareket.tur == tur &&
-		    (k->durum == ECHO_KARAR_KESIF || k->durum == ECHO_KARAR_KOPUS)) {
-			say++;
-		}
-	}
-	return say;
-}
-
-static size_t sahne_ici_koordinat_tekrari(const echo_dal *dal, int32_t x, int32_t y)
-{
-	size_t i;
-	size_t bas;
-	size_t say = 0u;
-
-	if (dal == NULL) {
-		return 0u;
-	}
-	bas = (dal->son_degisim_karar_indisi <= dal->karar_sayisi)
-		? dal->son_degisim_karar_indisi : 0u;
-	for (i = bas; i < dal->karar_sayisi; i++) {
-		const echo_karar_kaydi *k = &dal->kararlar[i];
-		if (k->hareket_secildi &&
-		    k->secilen_hareket.tur == ECHO_EL_MOVE_ABS &&
-		    k->secilen_hareket.a == x &&
-		    k->secilen_hareket.b == y) {
-			say++;
-		}
-	}
-	return say;
-}
-
-static size_t son_kullanim_mesafesi(const echo_dal *dal, const echo_el_olayi *olay)
-{
-	size_t i;
-
-	if (dal == NULL || olay == NULL || dal->karar_sayisi == 0u) {
-		return SIZE_MAX;
-	}
-	for (i = dal->karar_sayisi; i > 0u; i--) {
-		const echo_karar_kaydi *k = &dal->kararlar[i - 1u];
-		if (k->hareket_secildi && hareket_ayni_mi(&k->secilen_hareket, olay)) {
-			return dal->karar_sayisi - (i - 1u);
-		}
-	}
-	return SIZE_MAX;
-}
-
-/*
- * Yaşayan Parça 2 zaman çizgisinin kuyruğundan, mevcut kesintisiz durgunluk
- * serisi boyunca bu hareketin (veya hareket türünün) kaç kez karşılıksız
- * kaldığını doğrudan okur (ayrı sayaç tablosu yoktur).
- */
-static size_t kuyrukta_bos_hareket_sayisi(const echo_dal *dal,
-					  const echo_el_olayi *olay,
-					  int tur_bazli)
-{
-	const echo_parca2_motor *p2;
-	size_t ti;
-	size_t bos_say = 0u;
-
-	if (dal == NULL || olay == NULL || dal->ritim.ardisik_bos_adim == 0ULL) {
-		return 0u;
-	}
-	p2 = &dal->bellek;
-	if (p2->zaman_cizgisi_sayisi == 0u) {
-		return 0u;
-	}
-
-	for (ti = p2->zaman_cizgisi_sayisi; ti > 0u; ti--) {
-		const echo_zincir_halkasi *h = zc_halka_al(p2, ti - 1u);
-		if (h == NULL) {
-			continue;
-		}
-		if (h->tur == ECHO_HALKA_GOZLEM && h->gozlem_mevcut) {
-			if (gozlem_gercek_degisim_var_mi(&h->gozlem)) {
-				break;
-			}
-		} else if (h->tur == ECHO_HALKA_HAREKET && h->hareket_mevcut &&
-			   hareket_baslangic_mi(&h->hareket)) {
-			if (tur_bazli) {
-				if (h->hareket.tur == olay->tur) {
-					bos_say++;
-				}
-			} else if (hareket_ayni_mi(&h->hareket, olay)) {
-				bos_say++;
-			}
-		}
-	}
-	return bos_say;
-}
-
-/* ------------------------------------------- Mekanizma 1: Uyanan yollar */
 
 /*
  * Mekanizma 1: Parça 2'den gelen Şu an uyanan zincirler içindeki devam
@@ -809,14 +581,13 @@ static void uyanan_yol_adaylarini_topla(const echo_dal *dal, aday_havuzu *havuz)
 
 			if (gercek_degisim) {
 				(void)aday_havuzuna_ekle(
-					havuz, &hh->hareket,
+					havuz, dal, &hh->hareket,
 					ECHO_ADAY_HATIRLANAN_YOL,
 					u->zincir_no,
 					hh->halka_no,
 					(sonraki_g != NULL) ? sonraki_g->halka_no : 0ULL,
 					degisim,
-					u->ham_yakinlik_derecesi,
-					0.0);
+					u->ham_yakinlik_derecesi);
 				zincirden_bulundu = 1;
 			}
 		}
@@ -864,14 +635,13 @@ static void uyanan_yol_adaylarini_topla(const echo_dal *dal, aday_havuzu *havuz)
 								&nh->gozlem.genel_sahne);
 							double deg = (d_pkt > d_sahne) ? d_pkt : d_sahne;
 							(void)aday_havuzuna_ekle(
-								havuz, &th->hareket,
+								havuz, dal, &th->hareket,
 								ECHO_ADAY_HATIRLANAN_YOL,
 								u->zincir_no,
 								th->halka_no,
 								nh->halka_no,
 								deg,
-								u->ham_yakinlik_derecesi,
-								0.0);
+								u->ham_yakinlik_derecesi);
 							break;
 						}
 					}
@@ -883,11 +653,9 @@ static void uyanan_yol_adaylarini_topla(const echo_dal *dal, aday_havuzu *havuz)
 
 /*
  * Enkazdan deneme havuzu: Parça 2'deki TÜM geçmiş zincirlerde (başka sahnelerde
- * dâhil, hiçbirini silmeden) gerçek ekran değişimi üretmiş hareketleri toplar;
- * mevcut sahneye olan ham yapısal yakınlığı da doğrudan Parça 2'den okur.
+ * dâhil, hiçbirini silmeden) gerçek ekran değişimi üretmiş tüm hareketleri toplar.
  */
 static void enkaz_adaylarini_topla(const echo_dal *dal,
-				   const echo_algi_paketi *son_pkt,
 				   aday_havuzu *havuz,
 				   const echo_el_olayi *haric_hareket_opsiyonel)
 {
@@ -908,7 +676,6 @@ static void enkaz_adaylarini_topla(const echo_dal *dal,
 			const echo_zincir_halkasi *h = &z->halkalar[hi];
 			const echo_zincir_halkasi *sonraki_g = NULL;
 			double degisim = 0.0;
-			double yakinlik = 0.0;
 			int gercek_degisim = 0;
 			size_t nh_i;
 
@@ -973,636 +740,16 @@ static void enkaz_adaylarini_topla(const echo_dal *dal,
 			}
 
 			if (gercek_degisim) {
-				if (son_pkt != NULL && onceki_g != NULL && onceki_g->gozlem_mevcut) {
-					echo_yakinlik_olcusu yo = echo_parca2_icerik_yakinligi(
-						&onceki_g->gozlem.genel_sahne,
-						&son_pkt->genel_sahne);
-					yakinlik = yo.ham_yakinlik_derecesi;
-				}
 				(void)aday_havuzuna_ekle(
-					havuz, &h->hareket,
+					havuz, dal, &h->hareket,
 					ECHO_ADAY_ENKAZDAN,
 					z->zincir_no,
 					h->halka_no,
 					(sonraki_g != NULL) ? sonraki_g->halka_no : 0ULL,
 					degisim,
-					yakinlik,
 					0.0);
 			}
 		}
-	}
-}
-
-/* --------------------- PRNG'siz görsel-yapısal hedef ve hareket çıkarımı */
-
-/*
- * Yalnızca ekranda hiçbir değişen bölge ve hiçbir yapısal köşe noktası yoksa
- * (tamamen düz boş ekran) saf 2'lik orta nokta bölümüyle (1/2, 1/4, 3/4...)
- * ekranda sistematik konum üretir. PRNG veya sihirli sabit içermez.
- */
-static int32_t ikili_orta_nokta(uint64_t sira, int32_t boyut)
-{
-	uint64_t n = sira + 1ULL;
-	uint64_t pay = 0ULL;
-	uint64_t payda = 1ULL;
-	int32_t konum;
-
-	if (boyut <= 1) {
-		return 0;
-	}
-	while (n > 0ULL) {
-		pay = (pay << 1) | (n & 1ULL);
-		payda <<= 1;
-		n >>= 1;
-	}
-	konum = (int32_t)((pay * (uint64_t)boyut) / payda);
-	if (konum < 0) konum = 0;
-	if (konum >= boyut) konum = boyut - 1;
-	return konum;
-}
-
-static void dortlu_agac_konumu(uint64_t adim, int32_t w, int32_t h,
-			       int32_t *out_x, int32_t *out_y)
-{
-	uint64_t nx = 0ULL;
-	uint64_t ny = 0ULL;
-	uint64_t bit_x = 0ULL;
-	uint64_t bit_y = 0ULL;
-	uint64_t k = adim;
-	int eksen = 0;
-
-	while (k > 0ULL) {
-		if (eksen == 0) {
-			nx |= (k & 1ULL) << bit_x;
-			bit_x++;
-		} else {
-			ny |= (k & 1ULL) << bit_y;
-			bit_y++;
-		}
-		k >>= 1;
-		eksen ^= 1;
-	}
-	*out_x = ikili_orta_nokta(nx, w);
-	*out_y = ikili_orta_nokta(ny, h);
-}
-
-/*
- * Parça 1'in gerçek görsel yapısından (önce değişen bölgelerin ağırlık
- * merkezleri, ardından yapısal köşe/anahtar noktalar) sahnede en az denenmiş
- * ve en belirgin gerçek ekran konumunu çıkarır (sıfır PRNG).
- */
-static void gorsel_hedef_sec(const echo_parca3_motor *m,
-			     const echo_dal *dal,
-			     const echo_algi_paketi *son_pkt,
-			     const aday_havuzu *mevcut_havuz,
-			     int32_t *out_x,
-			     int32_t *out_y,
-			     double *out_onem)
-{
-	int32_t w = (m->ekran_genislik > 0) ? m->ekran_genislik : 1920;
-	int32_t h = (m->ekran_yukseklik > 0) ? m->ekran_yukseklik : 1200;
-	int bulundu = 0;
-	int32_t en_x = w / 2;
-	int32_t en_y = h / 2;
-	double en_skor = -1.0;
-	double en_ham_onem = 0.0;
-	size_t i;
-
-	if (son_pkt != NULL) {
-		/* 1. Parça 1'in yakaladığı gerçek değişen bölgeler */
-		if (son_pkt->degisen_parca_sayisi > 0u && son_pkt->degisen_parcalar != NULL) {
-			double maks_e = 0.0;
-			for (i = 0; i < son_pkt->degisen_parca_sayisi; i++) {
-				const echo_degisen_parca *dp = &son_pkt->degisen_parcalar[i];
-				double e = (double)dp->degisen_piksel_sayisi *
-					   (1.0 + dp->degisim_siddeti);
-				if (e > maks_e) maks_e = e;
-			}
-			for (i = 0; i < son_pkt->degisen_parca_sayisi; i++) {
-				const echo_degisen_parca *dp = &son_pkt->degisen_parcalar[i];
-				int32_t cx = dp->x + dp->genislik / 2;
-				int32_t cy = dp->y + dp->yukseklik / 2;
-				echo_el_olayi aday_ev;
-				size_t tekrar;
-				double e;
-				double norm_e;
-				double skor;
-
-				if (cx < 0) cx = 0;
-				if (cy < 0) cy = 0;
-				if (cx >= w) cx = w - 1;
-				if (cy >= h) cy = h - 1;
-
-				memset(&aday_ev, 0, sizeof(aday_ev));
-				aday_ev.tur = ECHO_EL_MOVE_ABS;
-				aday_ev.a = cx;
-				aday_ev.b = cy;
-				if (havuzda_hareket_var_mi(mevcut_havuz, &aday_ev)) {
-					continue;
-				}
-
-				tekrar = sahne_ici_koordinat_tekrari(dal, cx, cy);
-				e = (double)dp->degisen_piksel_sayisi * (1.0 + dp->degisim_siddeti);
-				norm_e = (maks_e > 0.0) ? (e / maks_e) : 1.0;
-				skor = (1.0 + norm_e) / (1.0 + (double)tekrar);
-				if (!bulundu || skor > en_skor) {
-					bulundu = 1;
-					en_skor = skor;
-					en_ham_onem = norm_e;
-					en_x = cx;
-					en_y = cy;
-				}
-			}
-		}
-
-		/* 2. Parça 1'in gerçek çözünürlüklü yapısal köşe / anahtar noktaları */
-		if (son_pkt->genel_sahne.anahtar_nokta_sayisi > 0u &&
-		    son_pkt->genel_sahne.anahtar_noktalar != NULL) {
-			double maks_k = 0.0;
-			for (i = 0; i < son_pkt->genel_sahne.anahtar_nokta_sayisi; i++) {
-				const echo_anahtar_nokta *an =
-					&son_pkt->genel_sahne.anahtar_noktalar[i];
-				double e = (double)an->kose_tepkisi * (1.0 + (double)an->yerel_kontrast);
-				if (e <= 0.0) e = 1.0 + (double)an->yerel_kontrast;
-				if (e > maks_k) maks_k = e;
-			}
-			for (i = 0; i < son_pkt->genel_sahne.anahtar_nokta_sayisi; i++) {
-				const echo_anahtar_nokta *an =
-					&son_pkt->genel_sahne.anahtar_noktalar[i];
-				int32_t kx = an->x;
-				int32_t ky = an->y;
-				echo_el_olayi aday_ev;
-				size_t tekrar;
-				double e;
-				double norm_k;
-				double skor;
-
-				if (kx < 0) kx = 0;
-				if (ky < 0) ky = 0;
-				if (kx >= w) kx = w - 1;
-				if (ky >= h) ky = h - 1;
-
-				memset(&aday_ev, 0, sizeof(aday_ev));
-				aday_ev.tur = ECHO_EL_MOVE_ABS;
-				aday_ev.a = kx;
-				aday_ev.b = ky;
-				if (havuzda_hareket_var_mi(mevcut_havuz, &aday_ev)) {
-					continue;
-				}
-
-				tekrar = sahne_ici_koordinat_tekrari(dal, kx, ky);
-				e = (double)an->kose_tepkisi * (1.0 + (double)an->yerel_kontrast);
-				if (e <= 0.0) e = 1.0 + (double)an->yerel_kontrast;
-				norm_k = (maks_k > 0.0) ? (e / maks_k) : 1.0;
-				skor = norm_k / (1.0 + (double)tekrar);
-				if (!bulundu || skor > en_skor) {
-					bulundu = 1;
-					en_skor = skor;
-					en_ham_onem = norm_k;
-					en_x = kx;
-					en_y = ky;
-				}
-			}
-		}
-	}
-
-	/* 3. Tamamen düz / algısız sahnede saf geometrik ikili bölüm */
-	if (!bulundu) {
-		uint64_t adim = (dal != NULL) ? (uint64_t)dal->karar_sayisi : 0ULL;
-		size_t deneme;
-		for (deneme = 0u; deneme < 16u; deneme++) {
-			echo_el_olayi aday_ev;
-			dortlu_agac_konumu(adim + (uint64_t)deneme, w, h, &en_x, &en_y);
-			memset(&aday_ev, 0, sizeof(aday_ev));
-			aday_ev.tur = ECHO_EL_MOVE_ABS;
-			aday_ev.a = en_x;
-			aday_ev.b = en_y;
-			if (!havuzda_hareket_var_mi(mevcut_havuz, &aday_ev) &&
-			    sahne_ici_koordinat_tekrari(dal, en_x, en_y) == 0u) {
-				break;
-			}
-		}
-		en_ham_onem = 0.0;
-	}
-
-	if (out_x != NULL) *out_x = en_x;
-	if (out_y != NULL) *out_y = en_y;
-	if (out_onem != NULL) *out_onem = en_ham_onem;
-}
-
-/*
- * Belirli bir donanım hareket türünde PRNG'siz, Parça 1 görsel yapısına ve
- * dalın kendi karar doygunluğuna dayalı geçerli ham El olayı üretir.
- */
-static echo_el_olayi tur_icin_yapisal_hareket_sec(const echo_parca3_motor *m,
-						  const echo_dal *dal,
-						  const echo_algi_paketi *son_pkt,
-						  const aday_havuzu *mevcut_havuz,
-						  echo_el_komut_turu tur,
-						  double *out_onem)
-{
-	static const echo_el_buton BUTONLAR[3] = {
-		ECHO_EL_BTN_SOL,
-		ECHO_EL_BTN_SAG,
-		ECHO_EL_BTN_ORTA
-	};
-	static const int32_t YON_X[8] = { 0,  1, 1, 1, 0, -1, -1, -1 };
-	static const int32_t YON_Y[8] = {-1, -1, 0, 1, 1,  1,  0, -1 };
-	echo_el_olayi olay;
-	int32_t w = (m->ekran_genislik > 0) ? m->ekran_genislik : 1920;
-	int32_t h = (m->ekran_yukseklik > 0) ? m->ekran_yukseklik : 1200;
-	double onem = 0.0;
-
-	memset(&olay, 0, sizeof(olay));
-	olay.tur = tur;
-
-	switch (tur) {
-	case ECHO_EL_MOVE_ABS: {
-		int32_t hx = 0;
-		int32_t hy = 0;
-		gorsel_hedef_sec(m, dal, son_pkt, mevcut_havuz, &hx, &hy, &onem);
-		olay.a = hx;
-		olay.b = hy;
-		break;
-	}
-
-	case ECHO_EL_MOVE_REL: {
-		int32_t cur_x = (dal != NULL && dal->imlec_biliniyor) ? dal->son_imlec_x : (w / 2);
-		int32_t cur_y = (dal != NULL && dal->imlec_biliniyor) ? dal->son_imlec_y : (h / 2);
-		int32_t hx = 0;
-		int32_t hy = 0;
-		int32_t dx;
-		int32_t dy;
-
-		gorsel_hedef_sec(m, dal, son_pkt, NULL, &hx, &hy, &onem);
-		dx = hx - cur_x;
-		dy = hy - cur_y;
-		if (dx != 0 || dy != 0) {
-			echo_el_olayi aday_ev;
-			memset(&aday_ev, 0, sizeof(aday_ev));
-			aday_ev.tur = ECHO_EL_MOVE_REL;
-			aday_ev.a = dx;
-			aday_ev.b = dy;
-			if (!havuzda_hareket_var_mi(mevcut_havuz, &aday_ev) &&
-			    sahne_ici_hareket_tekrari(dal, &aday_ev) == 0u) {
-				olay.a = dx;
-				olay.b = dy;
-				break;
-			}
-		}
-
-		/* Hedef imleçle örtüşüyorsa en az denenmiş geometrik yöne geç */
-		{
-			int32_t kisa = (w < h) ? w : h;
-			int32_t adim = (kisa >= 8) ? (kisa / 8) : 1;
-			size_t en_iyi_yi = 0u;
-			size_t en_az_sahne = SIZE_MAX;
-			size_t en_az_top = SIZE_MAX;
-			size_t yi;
-
-			for (yi = 0u; yi < 8u; yi++) {
-				echo_el_olayi deneme;
-				size_t st;
-				size_t tt;
-				memset(&deneme, 0, sizeof(deneme));
-				deneme.tur = ECHO_EL_MOVE_REL;
-				deneme.a = YON_X[yi] * adim;
-				deneme.b = YON_Y[yi] * adim;
-				if (havuzda_hareket_var_mi(mevcut_havuz, &deneme)) {
-					continue;
-				}
-				st = sahne_ici_hareket_tekrari(dal, &deneme);
-				tt = toplam_hareket_tekrari(dal, &deneme);
-				if (st < en_az_sahne || (st == en_az_sahne && tt < en_az_top)) {
-					en_az_sahne = st;
-					en_az_top = tt;
-					en_iyi_yi = yi;
-				}
-			}
-			olay.a = YON_X[en_iyi_yi] * adim;
-			olay.b = YON_Y[en_iyi_yi] * adim;
-		}
-		break;
-	}
-
-	case ECHO_EL_BTN_DOWN: {
-		size_t bi;
-		echo_el_buton sec_b = ECHO_EL_BTN_SOL;
-		size_t en_az_sahne = SIZE_MAX;
-		size_t en_az_top = SIZE_MAX;
-		int bulundu = 0;
-
-		for (bi = 0u; bi < 3u; bi++) {
-			echo_el_olayi deneme;
-			size_t st;
-			size_t tt;
-			memset(&deneme, 0, sizeof(deneme));
-			deneme.tur = ECHO_EL_BTN_DOWN;
-			deneme.buton = BUTONLAR[bi];
-			if (havuzda_hareket_var_mi(mevcut_havuz, &deneme)) {
-				continue;
-			}
-			st = sahne_ici_hareket_tekrari(dal, &deneme);
-			tt = toplam_hareket_tekrari(dal, &deneme);
-			if (!bulundu || st < en_az_sahne ||
-			    (st == en_az_sahne && tt < en_az_top)) {
-				bulundu = 1;
-				en_az_sahne = st;
-				en_az_top = tt;
-				sec_b = BUTONLAR[bi];
-			}
-		}
-		olay.buton = sec_b;
-		break;
-	}
-
-	case ECHO_EL_KEY_DOWN: {
-		size_t ki;
-		int32_t sec_k = ETKILESIM_TUS_KODLARI[0];
-		size_t en_az_sahne = SIZE_MAX;
-		size_t en_az_top = SIZE_MAX;
-		int bulundu = 0;
-
-		for (ki = 0u; ki < ETKILESIM_TUS_SAYISI; ki++) {
-			echo_el_olayi deneme;
-			size_t st;
-			size_t tt;
-			memset(&deneme, 0, sizeof(deneme));
-			deneme.tur = ECHO_EL_KEY_DOWN;
-			deneme.a = ETKILESIM_TUS_KODLARI[ki];
-			if (havuzda_hareket_var_mi(mevcut_havuz, &deneme)) {
-				continue;
-			}
-			st = sahne_ici_hareket_tekrari(dal, &deneme);
-			tt = toplam_hareket_tekrari(dal, &deneme);
-			if (!bulundu || st < en_az_sahne ||
-			    (st == en_az_sahne && tt < en_az_top)) {
-				bulundu = 1;
-				en_az_sahne = st;
-				en_az_top = tt;
-				sec_k = ETKILESIM_TUS_KODLARI[ki];
-			}
-		}
-		olay.a = sec_k;
-		break;
-	}
-
-	default: {
-		int32_t hx = 0;
-		int32_t hy = 0;
-		olay.tur = ECHO_EL_MOVE_ABS;
-		gorsel_hedef_sec(m, dal, son_pkt, mevcut_havuz, &hx, &hy, &onem);
-		olay.a = hx;
-		olay.b = hy;
-		break;
-	}
-	}
-
-	echo_el_olay_metin(&olay, olay.ham_metin, sizeof(olay.ham_metin));
-	if (out_onem != NULL) {
-		*out_onem = onem;
-	}
-	return olay;
-}
-
-/* ------------------------------------------- Mekanizma 3: Sabit eşiksiz gerilim */
-
-/*
- * Sabit eşiksiz, katsayısız, süre varsayımsız ve PRNG'siz göreli gerilim ve
- * kopuş tetikleyicisi:
- *   - Sistemin kendi geçmişinde değişim öncesinde yaşadığı ortalama boş adım
- *     sayısı: ort_adim = toplam_seri_uzunlugu / tamamlanan_seri_sayisi
- *   - Güncel kesintisiz durgunluk kendi geçmiş çözüm ortalamasını aştığında
- *     (ardisik_bos_adim * tamamlanan_seri_sayisi > toplam_seri_uzunlugu
- *      veya süre ekseninde aynısı) zar atmadan doğrudan Kopuşa geçer.
- *   - Henüz hiç değişim görülmemiş soğuk başlangıçta (tamamlanan_seri_sayisi == 0)
- *     4 donanım hareket türünün tamamı karşılıksız geçtiğinde Kopuş tetiklenir.
- */
-static double goreli_gerilim_hesapla(const echo_ritim_dagilimi *r,
-				     double *gecmis_ortalama_cikti,
-				     int *kopus_tetiklendi_cikti)
-{
-	double mu_bos_duz;
-	double g_adim;
-	double gerilim;
-	int kopus = 0;
-
-	if (r == NULL) {
-		if (gecmis_ortalama_cikti != NULL) *gecmis_ortalama_cikti = 0.0;
-		if (kopus_tetiklendi_cikti != NULL) *kopus_tetiklendi_cikti = 0;
-		return 0.0;
-	}
-
-	mu_bos_duz = ((double)r->toplam_seri_uzunlugu + 1.0) /
-		     ((double)r->tamamlanan_seri_sayisi + 1.0);
-	if (gecmis_ortalama_cikti != NULL) {
-		*gecmis_ortalama_cikti = (r->tamamlanan_seri_sayisi > 0ULL)
-			? ((double)r->toplam_seri_uzunlugu / (double)r->tamamlanan_seri_sayisi)
-			: 0.0;
-	}
-
-	if (r->ardisik_bos_adim == 0ULL) {
-		if (kopus_tetiklendi_cikti != NULL) *kopus_tetiklendi_cikti = 0;
-		return 0.0;
-	}
-
-	g_adim = (double)r->ardisik_bos_adim /
-		 ((double)r->ardisik_bos_adim + mu_bos_duz);
-
-	if (r->tamamlanan_seri_sayisi > 0ULL &&
-	    r->toplam_durgun_ns > 0ULL &&
-	    r->ardisik_bos_ns > 0ULL) {
-		double mu_sure = (double)r->toplam_durgun_ns /
-				 (double)r->tamamlanan_seri_sayisi;
-		double g_sure = (double)r->ardisik_bos_ns /
-				((double)r->ardisik_bos_ns + mu_sure);
-		gerilim = (g_adim + g_sure) / 2.0;
-	} else {
-		gerilim = g_adim;
-	}
-
-	if (r->tamamlanan_seri_sayisi > 0ULL) {
-		int adim_asti = ((double)r->ardisik_bos_adim *
-				 (double)r->tamamlanan_seri_sayisi >
-				 (double)r->toplam_seri_uzunlugu) ? 1 : 0;
-		int sure_asti = (r->toplam_durgun_ns > 0ULL &&
-				 r->ardisik_bos_ns > 0ULL &&
-				 (double)r->ardisik_bos_ns *
-				 (double)r->tamamlanan_seri_sayisi >
-				 (double)r->toplam_durgun_ns) ? 1 : 0;
-		kopus = (adim_asti || sure_asti) ? 1 : 0;
-	} else {
-		/* Soğuk başlangıç: tüm donanım hareket türleri (4) yanıt vermezse kop */
-		kopus = (r->ardisik_bos_adim >= (uint64_t)TUM_MOTOR_TUR_SAYISI) ? 1 : 0;
-	}
-
-	if (kopus_tetiklendi_cikti != NULL) {
-		*kopus_tetiklendi_cikti = kopus;
-	}
-	return gerilim;
-}
-
-/* --------------------- Mekanizma 2: Gerilim & doygunlukla dinamik çekiş */
-
-/*
- * PRNG zar atma ve küresel sayaç tablosu olmadan, yaşayan Parça 2 zincir
- * rezonansı ve mevcut sahne içi doygunluk yorgunluğuyla aday seçimi:
- *   1. Hafıza / zincir rezonansı (yalnız yaşayan Parça 2 zincirlerinden):
- *      m_i = tekrar_sayisi * (ham_yakinlik > 0 ? ham_yakinlik : 1)
- *      r_yol(i) = (m_i + ort_m) / toplam_j(m_j + ort_m)
- *   2. Gözlenen gerçek ekran değişimi (yalnız ilgili zincir halkalarından):
- *      d_i = gozlenen_degisim_orani
- *      r_etki(i) = (d_i + ort_d) / toplam_j(d_j + ort_d)
- *   3. Eşit bileşenli taban çekiş (sabit katsayı yok):
- *      taban(i) = (r_yol(i) + r_etki(i)) / 2
- *   4. Sahne içi doygunluk / sinaptik yorgunluk direnci (sabit sönümleme yok):
- *      etkin_cekis(i) = taban(i) / (1 + doygunluk_yuku(i))
- *   5. Havuzu etkin çekişe göre büyükten küçüğe sıralar; en yüksek etkin
- *      çekişli aday (eşitlikte en görsel belirgin / en uzun süredir seçilmemiş)
- *      doğrudan 0. sıraya geçer. Doygunluk nedeniyle tek sabit cevaba kilitlenmez.
- */
-static size_t gerilim_doygunluk_cekis_sec(const echo_dal *dal, aday_havuzu *havuz)
-{
-	size_t i;
-	size_t j;
-	size_t k;
-	double m_top = 0.0;
-	double d_top = 0.0;
-	double ort_m;
-	double ort_d;
-	double payda_m = 0.0;
-	double payda_d = 0.0;
-	double toplam_w = 0.0;
-	double *m_deger = NULL;
-	double *d_deger = NULL;
-	size_t *mesafeler = NULL;
-
-	if (havuz == NULL || havuz->sayi == 0u) {
-		return 0u;
-	}
-	k = havuz->sayi;
-	m_deger = (double *)calloc(k, sizeof(double));
-	d_deger = (double *)calloc(k, sizeof(double));
-	mesafeler = (size_t *)calloc(k, sizeof(size_t));
-	if (m_deger == NULL || d_deger == NULL || mesafeler == NULL) {
-		free(m_deger);
-		free(d_deger);
-		free(mesafeler);
-		for (i = 0; i < k; i++) {
-			havuz->ogeler[i].goreli_agirlik = 1.0 / (double)k;
-			havuz->ogeler[i].cekis_payi = 1.0 / (double)k;
-		}
-		return 0u;
-	}
-
-	for (i = 0; i < k; i++) {
-		echo_karar_adayi *a = &havuz->ogeler[i];
-		size_t sahne_tekrar;
-		size_t bos_tekrar;
-
-		if (a->koken == ECHO_ADAY_HATIRLANAN_YOL || a->koken == ECHO_ADAY_ENKAZDAN) {
-			double yak = (a->ham_yakinlik > 0.0) ? a->ham_yakinlik : 1.0;
-			m_deger[i] = (double)a->tekrar_sayisi * yak;
-			d_deger[i] = a->gozlenen_degisim_orani;
-			sahne_tekrar = sahne_ici_hareket_tekrari(dal, &a->hareket);
-			bos_tekrar = kuyrukta_bos_hareket_sayisi(dal, &a->hareket, 0);
-		} else {
-			m_deger[i] = 0.0;
-			d_deger[i] = 0.0;
-			sahne_tekrar = sahne_ici_kesif_tur_tekrari(dal, a->hareket.tur);
-			bos_tekrar = kuyrukta_bos_hareket_sayisi(dal, &a->hareket, 1);
-		}
-
-		a->doygunluk_yuku = sahne_tekrar + bos_tekrar;
-		mesafeler[i] = son_kullanim_mesafesi(dal, &a->hareket);
-		m_top += m_deger[i];
-		d_top += d_deger[i];
-	}
-
-	ort_m = (m_top > 0.0) ? (m_top / (double)k) : 1.0;
-	ort_d = (d_top > 0.0) ? (d_top / (double)k) : 1.0;
-
-	for (i = 0; i < k; i++) {
-		payda_m += (m_deger[i] + ort_m);
-		payda_d += (d_deger[i] + ort_d);
-	}
-
-	for (i = 0; i < k; i++) {
-		echo_karar_adayi *a = &havuz->ogeler[i];
-		double r_yol = (m_deger[i] + ort_m) / payda_m;
-		double r_etki = (d_deger[i] + ort_d) / payda_d;
-		double taban = (r_yol + r_etki) / 2.0;
-		double direnc = 1.0 + (double)a->doygunluk_yuku;
-		double w = taban / direnc;
-
-		if (w <= 0.0) {
-			w = 1.0 / (double)k;
-		}
-		a->goreli_agirlik = w;
-		toplam_w += w;
-	}
-
-	for (i = 0; i < k; i++) {
-		havuz->ogeler[i].cekis_payi = havuz->ogeler[i].goreli_agirlik / toplam_w;
-	}
-
-	/*
-	 * Kararlı sıralama (etkin çekiş büyükten küçüğe):
-	 *   1. Yüksek etkin çekiş (`goreli_agirlik`)
-	 *   2. Eşitlikte yüksek görsel belirginlik (`gorsel_onem`)
-	 *   3. Eşitlikte en uzun süredir seçilmemiş aday (`mesafeler`)
-	 */
-	for (i = 0; i < k; i++) {
-		size_t en_iyi = i;
-		for (j = i + 1u; j < k; j++) {
-			double fark = havuz->ogeler[j].goreli_agirlik -
-				      havuz->ogeler[en_iyi].goreli_agirlik;
-			int daha_iyi = 0;
-			if (fark > 1e-12) {
-				daha_iyi = 1;
-			} else if (fabs(fark) <= 1e-12) {
-				double gfark = havuz->ogeler[j].gorsel_onem -
-					       havuz->ogeler[en_iyi].gorsel_onem;
-				if (gfark > 1e-12) {
-					daha_iyi = 1;
-				} else if (fabs(gfark) <= 1e-12 &&
-					   mesafeler[j] > mesafeler[en_iyi]) {
-					daha_iyi = 1;
-				}
-			}
-			if (daha_iyi) {
-				en_iyi = j;
-			}
-		}
-		if (en_iyi != i) {
-			echo_karar_adayi gec_a = havuz->ogeler[i];
-			size_t gec_m = mesafeler[i];
-			havuz->ogeler[i] = havuz->ogeler[en_iyi];
-			havuz->ogeler[en_iyi] = gec_a;
-			mesafeler[i] = mesafeler[en_iyi];
-			mesafeler[en_iyi] = gec_m;
-		}
-	}
-
-	free(m_deger);
-	free(d_deger);
-	free(mesafeler);
-	return 0u;
-}
-
-static void tepki_yayinla(echo_parca3_motor *m, const echo_el_olayi *olay)
-{
-	char satir[128];
-
-	if (m == NULL || m->tepki_kancasi == NULL || olay == NULL ||
-	    !hareket_baslangic_mi(olay)) {
-		return;
-	}
-	if (echo_parca3_el_komut_bicimle(olay, satir, sizeof(satir)) == 0) {
-		m->tepki_kancasi(m->tepki_baglami, ECHO_KANAL_TEPKI, satir);
-	}
-	if (echo_parca3_el_birakma_komutu_bicimle(olay, satir, sizeof(satir)) == 0) {
-		m->tepki_kancasi(m->tepki_baglami, ECHO_KANAL_TEPKI, satir);
 	}
 }
 
@@ -1642,8 +789,6 @@ int echo_parca3_baslat(echo_parca3_motor *m,
 	kok->akis_modu = akis_modu;
 	kok->olusturma_zamani = bas;
 	kok->son_etkinlik_zamani = bas;
-	kok->son_imlec_x = ekran_genislik / 2;
-	kok->son_imlec_y = ekran_yukseklik / 2;
 
 	if (echo_parca2_baslat(&kok->bellek, akis_modu) != 0) {
 		free(m->dallar);
@@ -1741,7 +886,6 @@ const echo_zincir_halkasi *echo_parca3_el_hareketi_isle(echo_parca3_motor *m,
 	h = echo_parca2_el_hareketi_ekle(&dal->bellek, olay, &simdi);
 	if (h != NULL) {
 		dal->son_etkinlik_zamani = simdi;
-		dal_imlec_guncelle(m, dal, olay);
 		if (hareket_baslangic_mi(olay)) {
 			dal->bekleyen_hareket_var = 1;
 			dal->bekleyen_hareket = *olay;
@@ -1759,7 +903,6 @@ const echo_zincir_halkasi *echo_parca3_gozlem_isle(echo_parca3_motor *m,
 	const echo_zincir_halkasi *onceki_g;
 	const echo_zincir_halkasi *h;
 	int degisim_var;
-	int baglam_degisti = 0;
 
 	if (m == NULL || paket == NULL) {
 		return NULL;
@@ -1771,11 +914,10 @@ const echo_zincir_halkasi *echo_parca3_gozlem_isle(echo_parca3_motor *m,
 
 	onceki_g = dalin_son_gozlemi(&dal->bellek);
 	degisim_var = gozlem_gercek_degisim_var_mi(paket);
-	if (onceki_g != NULL && onceki_g->gozlem_mevcut &&
+	if (!degisim_var && onceki_g != NULL && onceki_g->gozlem_mevcut &&
 	    echo_parca2_sahne_baska_baglam_mi(&onceki_g->gozlem.genel_sahne,
 					      &paket->genel_sahne)) {
 		degisim_var = 1;
-		baglam_degisti = 1;
 	}
 
 	h = echo_parca2_gozlem_ekle(&dal->bellek, paket);
@@ -1783,11 +925,6 @@ const echo_zincir_halkasi *echo_parca3_gozlem_isle(echo_parca3_motor *m,
 		return NULL;
 	}
 	dal->son_etkinlik_zamani = paket->zaman;
-
-	/* Yeni sahne veya gerçek ekran değişimi doygunluk penceresini yeniler (silme yok) */
-	if (degisim_var || baglam_degisti) {
-		dal->son_degisim_karar_indisi = dal->karar_sayisi;
-	}
 
 	/* Öncesinde bekleyen bir hareket/karar varsa gerçek ekran etkisini işle */
 	if (dal->bekleyen_hareket_var) {
@@ -1825,7 +962,7 @@ const echo_zincir_halkasi *echo_parca3_gozlem_isle(echo_parca3_motor *m,
 	return h;
 }
 
-/* ------------------------------------------- Mekanizma 1 + 2 + 3: Karar ver */
+/* ------------------------------------------- karar adımı (PRNG/kura söküldü) */
 
 const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 					      const echo_algi_paketi *son_paket_opsiyonel,
@@ -1833,16 +970,10 @@ const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 {
 	echo_dal *dal;
 	echo_zaman simdi;
-	const echo_algi_paketi *pkt = son_paket_opsiyonel;
-	double gerilim;
-	double gecmis_ort_bos = 0.0;
-	int kopusa_gecti = 0;
-	echo_el_komut_turu kopulan_tur = ECHO_EL_BOS;
 	aday_havuzu havuz;
-	size_t secilen_indis;
 	echo_karar_kaydi *kayit;
-	size_t i;
 
+	(void)son_paket_opsiyonel;
 	if (m == NULL) {
 		return NULL;
 	}
@@ -1852,84 +983,10 @@ const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 	}
 	simdi = (zaman_opsiyonel != NULL) ? *zaman_opsiyonel : echo_zaman_simdi();
 
-	if (pkt == NULL) {
-		const echo_zincir_halkasi *sg = dalin_son_gozlemi(&dal->bellek);
-		if (sg != NULL && sg->gozlem_mevcut) {
-			pkt = &sg->gozlem;
-		}
-	}
-
 	memset(&havuz, 0, sizeof(havuz));
-
-	/* Sabit eşiksiz, PRNG'siz göreli gerilim ve kopuş değerlendirmesi */
-	gerilim = goreli_gerilim_hesapla(&dal->ritim, &gecmis_ort_bos, &kopusa_gecti);
-	if (kopusa_gecti) {
-		if (dal->son_bos_hareket_var) {
-			kopulan_tur = dal->son_bos_hareket.tur;
-		} else if (dal->son_karar_hareketi_var) {
-			kopulan_tur = dal->son_karar_hareketi.tur;
-		} else {
-			size_t ti;
-			for (ti = dal->bellek.zaman_cizgisi_sayisi; ti > 0u; ti--) {
-				const echo_zincir_halkasi *th =
-					zc_halka_al(&dal->bellek, ti - 1u);
-				if (th != NULL && th->tur == ECHO_HALKA_HAREKET &&
-				    th->hareket_mevcut && hareket_baslangic_mi(&th->hareket)) {
-					kopulan_tur = th->hareket.tur;
-					break;
-				}
-			}
-		}
-	}
-
-	if (kopusa_gecti) {
-		/*
-		 * Kopuş havuzu:
-		 *   1. Geçmiş başka zincirlerde gerçek ekran değişimi üretmiş enkaz hareketleri
-		 *   2. Karşılıksız kalan hareket türünden FARKLI hareket türlerine görsel-yapısal sıçrama
-		 */
-		enkaz_adaylarini_topla(dal, pkt, &havuz,
-				       dal->son_bos_hareket_var ? &dal->son_bos_hareket : NULL);
-		for (i = 0; i < TUM_MOTOR_TUR_SAYISI; i++) {
-			if (TUM_MOTOR_TURLERI[i] != kopulan_tur) {
-				double onem = 0.0;
-				echo_el_olayi yeni_har = tur_icin_yapisal_hareket_sec(
-					m, dal, pkt, &havuz, TUM_MOTOR_TURLERI[i], &onem);
-				(void)aday_havuzuna_ekle(&havuz, &yeni_har,
-							 ECHO_ADAY_KOPUS_TURU,
-							 0ULL, 0ULL, 0ULL,
-							 0.0, 0.0, onem);
-			}
-		}
-	} else {
-		/*
-		 * Normal karar havuzu:
-		 *   1. Mekanizma 1: Parça 2 uyanan zincirlerinden devam yolları (Hatırlanan yol)
-		 *   2. Parça 1 görsel yapısına dayalı 4 donanım hareket türünden keşif adayları
-		 */
-		uyanan_yol_adaylarini_topla(dal, &havuz);
-		for (i = 0; i < TUM_MOTOR_TUR_SAYISI; i++) {
-			double onem = 0.0;
-			echo_el_olayi kesif_har = tur_icin_yapisal_hareket_sec(
-				m, dal, pkt, &havuz, TUM_MOTOR_TURLERI[i], &onem);
-			(void)aday_havuzuna_ekle(&havuz, &kesif_har,
-						 ECHO_ADAY_KESIF,
-						 0ULL, 0ULL, 0ULL,
-						 0.0, 0.0, onem);
-		}
-	}
-
-	/* Güvenlik: havuz asla boş kalamaz */
-	if (havuz.sayi == 0u) {
-		double onem = 0.0;
-		echo_el_olayi yedek = tur_icin_yapisal_hareket_sec(
-			m, dal, pkt, &havuz, ECHO_EL_MOVE_ABS, &onem);
-		(void)aday_havuzuna_ekle(&havuz, &yedek, ECHO_ADAY_KESIF,
-					 0ULL, 0ULL, 0ULL, 0.0, 0.0, onem);
-	}
-
-	/* Mekanizma 2: PRNG'siz, sayaç tablosuz gerilim-doygunluk çekiş seçimi */
-	secilen_indis = gerilim_doygunluk_cekis_sec(dal, &havuz);
+	uyanan_yol_adaylarini_topla(dal, &havuz);
+	enkaz_adaylarini_topla(dal, &havuz,
+			       dal->son_bos_hareket_var ? &dal->son_bos_hareket : NULL);
 
 	kayit = dal_karar_ekle(dal);
 	if (kayit == NULL) {
@@ -1937,95 +994,32 @@ const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 		return NULL;
 	}
 
-	{
-		const echo_karar_adayi *sec = &havuz.ogeler[secilen_indis];
-		char har_metin[96];
+	kayit->karar_no = m->sonraki_karar_no++;
+	kayit->dal_indisi = m->aktif_dal_indisi;
+	kayit->dal_no = dal->dal_no;
+	kayit->akis_modu = m->akis_modu;
+	kayit->zaman = simdi;
+	kayit->durum = ECHO_KARAR_KESIF;
+	kayit->hareket_secildi = 0;
+	kayit->anlik_ardisik_bos_adim = dal->ritim.ardisik_bos_adim;
+	kayit->gecmis_ortalama_bos_adim = (dal->ritim.tamamlanan_seri_sayisi > 0ULL)
+		? ((double)dal->ritim.toplam_seri_uzunlugu /
+		   (double)dal->ritim.tamamlanan_seri_sayisi)
+		: 0.0;
+	kayit->adaylar = havuz.ogeler;
+	kayit->aday_sayisi = havuz.sayi;
+	snprintf(kayit->aciklama, sizeof(kayit->aciklama),
+		 "Parça 2 adayları toplandı (%zu aday); PRNG ve sayaç kura seçimi söküldü",
+		 kayit->aday_sayisi);
 
-		kayit->karar_no = m->sonraki_karar_no++;
-		kayit->dal_indisi = m->aktif_dal_indisi;
-		kayit->dal_no = dal->dal_no;
-		kayit->akis_modu = m->akis_modu;
-		kayit->zaman = simdi;
-		kayit->hareket_secildi = 1;
-		kayit->secilen_hareket = sec->hareket;
-		kayit->kaynak_zincir_no = sec->kaynak_zincir_no;
-		kayit->kaynak_halka_no = sec->kaynak_halka_no;
-		kayit->sonuc_halka_no = sec->sonuc_halka_no;
-		kayit->kopulan_hareket_turu = kopulan_tur;
-		kayit->secilen_cekis_payi = sec->cekis_payi;
-		kayit->goreli_gerilim = gerilim;
-		kayit->gecmis_ortalama_bos_adim = gecmis_ort_bos;
-		kayit->anlik_ardisik_bos_adim = dal->ritim.ardisik_bos_adim;
+	dal->son_etkinlik_zamani = simdi;
+	m->son_karar_var = 1;
+	m->son_karar_dal_indisi = m->aktif_dal_indisi;
+	m->son_karar_indisi = dal->karar_sayisi - 1u;
 
-		if (sec->koken == ECHO_ADAY_HATIRLANAN_YOL) {
-			kayit->durum = ECHO_KARAR_HATIRLANAN_YOL;
-		} else if (sec->koken == ECHO_ADAY_ENKAZDAN) {
-			kayit->durum = ECHO_KARAR_ENKAZDAN_DENEME;
-		} else if (kopusa_gecti) {
-			kayit->durum = ECHO_KARAR_KOPUS;
-		} else {
-			kayit->durum = ECHO_KARAR_KESIF;
-		}
-
-		/* Aday havuzunun sahipliğini doğrudan karar kaydına devret (silme/budama yok) */
-		kayit->adaylar = havuz.ogeler;
-		kayit->aday_sayisi = havuz.sayi;
-		havuz.ogeler = NULL;
-		havuz.sayi = 0u;
-		havuz.kapasite = 0u;
-
-		echo_el_olay_metin(&kayit->secilen_hareket, har_metin, sizeof(har_metin));
-		switch (kayit->durum) {
-		case ECHO_KARAR_HATIRLANAN_YOL:
-			snprintf(kayit->aciklama, sizeof(kayit->aciklama),
-				 "Uyanan Zincir #%llu (Halka #%llu) devamından seçildi: %s",
-				 (unsigned long long)kayit->kaynak_zincir_no,
-				 (unsigned long long)kayit->kaynak_halka_no,
-				 har_metin);
-			break;
-		case ECHO_KARAR_ENKAZDAN_DENEME:
-			snprintf(kayit->aciklama, sizeof(kayit->aciklama),
-				 "Geçmiş Zincir #%llu (Halka #%llu) enkazından deneniyor: %s",
-				 (unsigned long long)kayit->kaynak_zincir_no,
-				 (unsigned long long)kayit->kaynak_halka_no,
-				 har_metin);
-			break;
-		case ECHO_KARAR_KOPUS:
-			snprintf(kayit->aciklama, sizeof(kayit->aciklama),
-				 "Kopuş (%llu boş adım, gerilim %%%.0f): %s -> %s",
-				 (unsigned long long)kayit->anlik_ardisik_bos_adim,
-				 kayit->goreli_gerilim * 100.0,
-				 echo_parca3_hareket_turu_adi(kopulan_tur),
-				 echo_parca3_hareket_turu_adi(kayit->secilen_hareket.tur));
-			break;
-		default:
-			snprintf(kayit->aciklama, sizeof(kayit->aciklama),
-				 "Görsel yapı ve doygunluk dengesinden (%zu aday) seçildi: %s",
-				 kayit->aday_sayisi, har_metin);
-			break;
-		}
-
-		/* Bir sonraki gözlemde bu kararın gerçek ekran etkisini ölçmek için kaydet */
-		dal_imlec_guncelle(m, dal, &kayit->secilen_hareket);
-		dal->bekleyen_hareket_var = 1;
-		dal->bekleyen_hareket = kayit->secilen_hareket;
-		dal->bekleyen_hareket_zamani = simdi;
-		dal->son_karar_hareketi_var = 1;
-		dal->son_karar_hareketi = kayit->secilen_hareket;
-		dal->son_etkinlik_zamani = simdi;
-
-		m->son_karar_var = 1;
-		m->son_karar_dal_indisi = m->aktif_dal_indisi;
-		m->son_karar_indisi = dal->karar_sayisi - 1u;
-
-		/* Parça 3 -> Sinaps -> El ham tepki çıkışı */
-		tepki_yayinla(m, &kayit->secilen_hareket);
-
-		if (m->karar_kancasi != NULL) {
-			m->karar_kancasi(m->karar_baglami, dal, kayit);
-		}
+	if (m->karar_kancasi != NULL) {
+		m->karar_kancasi(m->karar_baglami, dal, kayit);
 	}
-
 	return kayit;
 }
 
@@ -2076,9 +1070,6 @@ int echo_parca3_dal_ac(echo_parca3_motor *m,
 	m->dallar[yeni_indis].olusturma_zamani = simdi;
 	m->dallar[yeni_indis].son_etkinlik_zamani = simdi;
 	m->dallar[yeni_indis].karistirma_dali = 0;
-	m->dallar[yeni_indis].imlec_biliniyor = m->dallar[kaynak_dal_indisi].imlec_biliniyor;
-	m->dallar[yeni_indis].son_imlec_x = m->dallar[kaynak_dal_indisi].son_imlec_x;
-	m->dallar[yeni_indis].son_imlec_y = m->dallar[kaynak_dal_indisi].son_imlec_y;
 
 	if (dal_adi != NULL && dal_adi[0] != '\0') {
 		snprintf(m->dallar[yeni_indis].ad, sizeof(m->dallar[yeni_indis].ad),
@@ -2110,7 +1101,20 @@ int echo_parca3_dal_ac(echo_parca3_motor *m,
 		}
 	}
 
-	dal_ritmini_ekle(&m->dallar[yeni_indis], &m->dallar[kaynak_dal_indisi]);
+	if (dal_egilimlerini_ekle(&m->dallar[yeni_indis], &m->dallar[kaynak_dal_indisi]) != 0) {
+		dal_yoket(&m->dallar[yeni_indis]);
+		m->dal_sayisi--;
+		m->sonraki_dal_no--;
+		return -1;
+	}
+	m->dallar[yeni_indis].ritim.ardisik_bos_adim =
+		m->dallar[kaynak_dal_indisi].ritim.ardisik_bos_adim;
+	m->dallar[yeni_indis].ritim.ardisik_bos_ns =
+		m->dallar[kaynak_dal_indisi].ritim.ardisik_bos_ns;
+	m->dallar[yeni_indis].ritim.durgunluk_baslangic_var =
+		m->dallar[kaynak_dal_indisi].ritim.durgunluk_baslangic_var;
+	m->dallar[yeni_indis].ritim.durgunluk_baslangici =
+		m->dallar[kaynak_dal_indisi].ritim.durgunluk_baslangici;
 
 	m->aktif_dal_indisi = yeni_indis;
 	if (yeni_dal_indisi_cikti != NULL) {
@@ -2184,8 +1188,6 @@ int echo_parca3_dallari_karistir(echo_parca3_motor *m,
 	m->dallar[yeni_indis].olusturma_zamani = simdi;
 	m->dallar[yeni_indis].son_etkinlik_zamani = simdi;
 	m->dallar[yeni_indis].karistirma_dali = 1;
-	m->dallar[yeni_indis].son_imlec_x = m->ekran_genislik / 2;
-	m->dallar[yeni_indis].son_imlec_y = m->ekran_yukseklik / 2;
 
 	if (dal_adi != NULL && dal_adi[0] != '\0') {
 		snprintf(m->dallar[yeni_indis].ad, sizeof(m->dallar[yeni_indis].ad),
@@ -2209,16 +1211,10 @@ int echo_parca3_dallari_karistir(echo_parca3_motor *m,
 	       kaynak_dal_sayisi * sizeof(size_t));
 	m->dallar[yeni_indis].kaynak_dal_sayisi = kaynak_dal_sayisi;
 
-	/* N dalın tamamındaki Parça 2 zincirlerini ve ritim geçmişini harmanla */
+	/* N dalın tamamındaki Parça 2 zincirlerini ve karar eğilimlerini harmanla */
 	for (i = 0; i < kaynak_dal_sayisi; i++) {
 		size_t k_indis = kaynak_dal_indisleri[i];
 		const echo_dal *kd = &m->dallar[k_indis];
-
-		if (kd->imlec_biliniyor) {
-			m->dallar[yeni_indis].imlec_biliniyor = 1;
-			m->dallar[yeni_indis].son_imlec_x = kd->son_imlec_x;
-			m->dallar[yeni_indis].son_imlec_y = kd->son_imlec_y;
-		}
 
 		for (zi = 0; zi < kd->bellek.zincir_sayisi; zi++) {
 			const echo_deneyim_zinciri *z = &kd->bellek.zincirler[zi];
@@ -2262,7 +1258,13 @@ int echo_parca3_dallari_karistir(echo_parca3_motor *m,
 			}
 		}
 
-		dal_ritmini_ekle(&m->dallar[yeni_indis], kd);
+		if (dal_egilimlerini_ekle(&m->dallar[yeni_indis], kd) != 0) {
+			free(aktarilanlar);
+			dal_yoket(&m->dallar[yeni_indis]);
+			m->dal_sayisi--;
+			m->sonraki_dal_no--;
+			return -1;
+		}
 	}
 
 	free(aktarilanlar);

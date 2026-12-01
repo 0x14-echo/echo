@@ -19,7 +19,7 @@ fi
 
 EKRAN="1920x1200"
 if command -v xdpyinfo >/dev/null 2>&1; then
-	ALGILANAN="$(xdpyinfo 2>/dev/null | awk '/dimensions:/ {if (!d) d=$2} END {print d}' || true)"
+	ALGILANAN="$(xdpyinfo 2>/dev/null | awk '/dimensions:/ {print $2; exit}')"
 	if [ -n "$ALGILANAN" ]; then
 		EKRAN="$ALGILANAN"
 	fi
