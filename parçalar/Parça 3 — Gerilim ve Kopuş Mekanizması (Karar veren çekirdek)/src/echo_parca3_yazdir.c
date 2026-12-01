@@ -164,8 +164,8 @@ void echo_parca3_karar_yazdir(const echo_parca3_motor *m,
 
 	if (karar->hareket_secildi) {
 		echo_el_olay_metin(&karar->secilen_hareket, har_metin, sizeof(har_metin));
-		fprintf(cikti, "Seçilen hareket: %s (olasılık: %%%.2f)\n",
-			har_metin, karar->secilen_olasilik * 100.0);
+		fprintf(cikti, "Seçilen hareket: %s (çekiş payı: %%%.2f)\n",
+			har_metin, karar->secilen_cekis_payi * 100.0);
 	} else {
 		fprintf(cikti, "Seçilen hareket: Dal işlemi (hareket üretilmedi)\n");
 	}
@@ -192,12 +192,12 @@ void echo_parca3_karar_yazdir(const echo_parca3_motor *m,
 		fprintf(cikti, "\n");
 	}
 
-	if (karar->anlik_ardisik_bos_adim > 0ULL || karar->goreli_kopma_olasiligi > 0.0) {
+	if (karar->anlik_ardisik_bos_adim > 0ULL || karar->goreli_gerilim > 0.0) {
 		fprintf(cikti,
-			"Durgunluk ritmi: ardışık boş adım=%llu | geçmiş ortalama=%.2f | göreli kopuş ihtimali=%%%.1f\n",
+			"Durgunluk ritmi: ardışık boş adım=%llu | geçmiş ortalama=%.2f | göreli gerilim=%%%.1f\n",
 			(unsigned long long)karar->anlik_ardisik_bos_adim,
 			karar->gecmis_ortalama_bos_adim,
-			karar->goreli_kopma_olasiligi * 100.0);
+			karar->goreli_gerilim * 100.0);
 	}
 
 	if (karar->aciklama[0] != '\0') {
@@ -205,18 +205,19 @@ void echo_parca3_karar_yazdir(const echo_parca3_motor *m,
 	}
 
 	if (karar->aday_sayisi > 0u && karar->adaylar != NULL) {
-		fprintf(cikti, "Aday dağılımı (%zu aday; sıfıra kilitlenen yok):\n",
+		fprintf(cikti, "Aday çekiş dağılımı (%zu aday; sıfıra kilitlenen yok):\n",
 			karar->aday_sayisi);
 		for (i = 0; i < karar->aday_sayisi; i++) {
 			const echo_karar_adayi *a = &karar->adaylar[i];
 			echo_el_olay_metin(&a->hareket, har_metin, sizeof(har_metin));
 			fprintf(cikti,
-				"  %zu. %s [%s] — olasılık: %%%.2f | tekrar: %zu | değişim: %.4f",
+				"  %zu. %s [%s] — çekiş payı: %%%.2f | zincir kanıtı: %zu | doygunluk: %zu | değişim: %.4f",
 				i + 1u,
 				har_metin,
 				aday_kokeni_adi(a->koken),
-				a->secim_olasiligi * 100.0,
+				a->cekis_payi * 100.0,
 				a->tekrar_sayisi,
+				a->doygunluk_yuku,
 				a->gozlenen_degisim_orani);
 			if (a->kaynak_zincir_no > 0ULL) {
 				fprintf(cikti, " | Zincir #%llu",

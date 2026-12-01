@@ -267,15 +267,15 @@ static void neden_metni_kur(const echo_parca4_motor *m,
 	default:
 		if (m->p2_uyanan_ani.mevcut) {
 			snprintf(cikti, boyut,
-				 "%.1f sn önceki anı uyandı; determinist kilitlenmeyi kırmak için olasılıksal keşif seçildi.",
+				 "%.1f sn önceki anı uyandı; doygunluk dengesiyle görsel keşif deneniyor.",
 				 m->p2_uyanan_ani.kac_sn_once);
 		} else if (m->p1_son_bolge_sayisi > 0u) {
 			snprintf(cikti, boyut,
-				 "Ekranda %zu bölge değişti; eşleşen eski anı yok, olasılıksal keşif deneniyor.",
+				 "Ekranda %zu bölge değişti; eşleşen eski anı yok, görsel yapıya dayalı keşif deneniyor.",
 				 m->p1_son_bolge_sayisi);
 		} else {
 			snprintf(cikti, boyut,
-				 "Yeni sahne bağlamı — olasılıksal keşif hareketi deneniyor.");
+				 "Yeni sahne bağlamı — görsel yapıya dayalı keşif deneniyor.");
 		}
 		break;
 	}
@@ -420,8 +420,8 @@ static echo_bolum *bolum_ekle_ic(echo_parca4_motor *m,
 		b->secilen_hareket = karar_opsiyonel->secilen_hareket;
 		b->kaynak_zincir_no = karar_opsiyonel->kaynak_zincir_no;
 		b->kaynak_halka_no = karar_opsiyonel->kaynak_halka_no;
-		b->secilen_olasilik = karar_opsiyonel->secilen_olasilik;
-		b->goreli_kopma_olasiligi = karar_opsiyonel->goreli_kopma_olasiligi;
+		b->secilen_cekis_payi = karar_opsiyonel->secilen_cekis_payi;
+		b->goreli_gerilim = karar_opsiyonel->goreli_gerilim;
 
 		if (karar_opsiyonel->hareket_secildi) {
 			char hm[96];
@@ -489,11 +489,7 @@ static int dal_bellek_on_ekini_kur(echo_dal *hedef_dal,
 	if (echo_parca2_baslat(&hedef_dal->bellek, akis_modu) != 0) return -1;
 
 	memset(&hedef_dal->ritim, 0, sizeof(hedef_dal->ritim));
-	memset(hedef_dal->tur_dagilimlari, 0, sizeof(hedef_dal->tur_dagilimlari));
-	free(hedef_dal->hareket_dagilimlari);
-	hedef_dal->hareket_dagilimlari = NULL;
-	hedef_dal->hareket_dagilim_sayisi = 0u;
-	hedef_dal->hareket_dagilim_kapasitesi = 0u;
+	hedef_dal->son_degisim_karar_indisi = 0u;
 	hedef_dal->bekleyen_hareket_var = 0;
 	hedef_dal->son_karar_hareketi_var = 0;
 	hedef_dal->son_bos_hareket_var = 0;
@@ -748,7 +744,7 @@ static void karar_sonrasi_gecis_ve_oto_dal(echo_parca4_motor *m,
 		dk->son_bolum_karar_durumu = k->durum;
 	}
 
-	if (m->otomatik_dallan && k->durum == ECHO_KARAR_KOPUS) {
+	if (m->otomatik_dallan && durum_degisti && k->durum == ECHO_KARAR_KOPUS) {
 		size_t yeni_indis = 0u;
 		uint64_t kaynak_no = m->p3.dallar[aktif_indis].dal_no;
 		uint64_t kaynak_bolum_no = (dk->bolum_sayisi > 0u)

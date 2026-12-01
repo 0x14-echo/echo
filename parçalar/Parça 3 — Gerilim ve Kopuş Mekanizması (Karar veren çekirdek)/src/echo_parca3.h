@@ -1,13 +1,14 @@
 /*
- * echo_parca3.h — echo Parça 3: Karar, Kopuş ve Sınırsız (N-Yönlü) Dallanma
+ * echo_parca3.h — echo Parça 3: Gerilim, Kopuş ve Sınırsız (N-Yönlü) Dallanma
  * Çekirdeği.
  *
  * 0x14 Ekosistemi — Mevcut Parça 1 (ham görsel algı) ve Parça 2 (canlı
  * zincir, içerik eşleştirme ve hatırlama) katmanlarının doğrudan üzerine
- * oturan; sabit eşik, sabit katsayı, sabit süre penceresi, silme, budama,
- * unutma, ödül-ceza puanı, hazır ML/RL kütüphanesi veya yapay anlık görüntü
- * kimliği bürokrasisi olmadan karar veren, durgunluktan kopan ve sınırsız
- * (N-yönlü) dallanma / çoklu dal karıştırma yürüten karar çekirdeği.
+ * oturan; PRNG zar atma, sayaç tablosuyla kura çekme, sabit eşik, sabit
+ * katsayı, sabit süre penceresi, silme, budama, unutma, genelleme varsayımı,
+ * ödül-ceza puanı, hazır ML/RL kütüphanesi veya yapay anlık görüntü kimliği
+ * bürokrasisi olmadan karar veren, durgunluktan kopan ve sınırsız (N-yönlü)
+ * dallanma / çoklu dal karıştırma yürüten karar çekirdeği.
  *
  * ============================================================================
  * KALICI MİMARİ NOT — AKIŞ KURALI VE AÇIK UÇLU SERBEST MOD
@@ -17,9 +18,11 @@
  *      - Görsel + karar yolu : Göz -> Sinaps -> Parça 1 -> Parça 2 -> Parça 3 -> Sinaps -> El
  *      - Ham hareket geri beslemesi: El -> Sinaps -> Parça 2
  *        (yolda birleştirilmeden ayrı ham sinyal olarak ulaşır)
- *      - Parça 3, Parça 2'nin uyanan zincirlerinden ve canlı deneyim ağından
- *        olasılıksal seçim, kopuş, enkazdan deneme ve sınırsız dallanma
- *        üreterek ham `el` komutlarını Sinaps üzerinden El'e yayınlar.
+ *      - Parça 3, doğrudan Parça 2'nin uyanan canlı zincirlerinden, Parça 1'in
+ *        gerçek görsel yapısından (değişen bölgeler ve yapısal köşe noktaları)
+ *        ve dalın kendi eklemeli karar/durgunluk geçmişinden türeyen gerilim-
+ *        doygunluk çekişiyle hareket seçer, durgunluktan kopar ve ham `el`
+ *        komutlarını Sinaps üzerinden El'e yayınlar.
  *
  * 2. Serbest Mod (ECHO_AKIS_SERBEST):
  *      - İleride standart sıralı akışın yanında her parçanın kendi başına
@@ -31,13 +34,20 @@
  * ============================================================================
  *
  * KESİN TASARIM İLKELERİ (TAVİZSİZ):
+ *   - PRNG / rastgele sayı üreteci (zar atma) yoktur: koordinat, tuş, düğme ve
+ *     karar seçimi tamamen Parça 1'in gerçek görsel yapısından, Parça 2'nin
+ *     yaşayan deneyim zincirlerinden ve gerilim/doygunluk dinamiğinden doğar.
+ *   - Küresel sayaç tablosu ve genelleme varsayımı yoktur: başka sahnede işe
+ *     yaramış bir hareket, o sahneyi uyandırmayan yeni bir sahnede sayaç
+ *     puanıyla dayatılmaz; her kanıt doğrudan yaşayan Parça 2 zincirlerinden
+ *     okunur.
  *   - Sabit eşik, sabit katsayı ve sabit süre penceresi varsayımı yoktur:
- *     tüm geçişler, seçim ağırlıkları ve kopuş eğilimleri sistemin kendi
- *     geçmiş akışındaki dağılıma göre göreli çalışır.
- *   - Silme, budama, eleme, kapasite üst sınırı veya otomatik unutma
- *     yoktur: hiçbir dal, karar kaydı, deneyim veya zincir silinmez.
- *   - Hazır ML/RL kütüphanesi, ödül-ceza puanı, yargı etiketi veya anlık
- *     görüntü kimliği bürokrasisi yoktur.
+ *     gerilim ve kopuş sistemin kendi geçmiş akışındaki çözüm ritmine göre
+ *     göreli çalışır.
+ *   - Silme, budama, eleme, kapasite üst sınırı veya otomatik unutma yoktur:
+ *     hiçbir dal, karar kaydı, deneyim veya zincir silinmez.
+ *   - Hazır ML/RL kütüphanesi, ödül-ceza puanı, yargı etiketi veya yapay
+ *     anlık görüntü kimliği bürokrasisi yoktur.
  *   - Sınırsız (N-yönlü) dallanma ve çoklu dal karıştırma: 2 dal sınırı
  *     yoktur; 3, 10 veya N tane dal tek yeni bir dalda harmanlanabilir ve
  *     tüm eski dallar eksiksiz korunur.
@@ -54,7 +64,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define ECHO_PARCA3_SURUM "0.1.0"
+#define ECHO_PARCA3_SURUM "0.2.0"
 
 /* ---------------------------------------------------------- karar durumları */
 
@@ -70,9 +80,9 @@ typedef enum echo_karar_durumu {
 /* Bir adayın havuza hangi kaynaktan geldiğini gösterir */
 typedef enum echo_aday_kokeni {
 	ECHO_ADAY_HATIRLANAN_YOL = 1,   /* Parça 2 uyanan zincir devam halkası */
-	ECHO_ADAY_ENKAZDAN = 2,         /* Başka geçmiş sahnede gerçek değişim yaratmış hareket */
-	ECHO_ADAY_KESIF = 3,            /* Farklı/keşif hareket seçeneği */
-	ECHO_ADAY_KOPUS_TURU = 4        /* Durgun hareket türünden farklı hareket türü */
+	ECHO_ADAY_ENKAZDAN = 2,         /* Başka geçmiş zincirde gerçek değişim yaratmış hareket */
+	ECHO_ADAY_KESIF = 3,            /* Parça 1 görsel yapısına dayalı keşif hareketi */
+	ECHO_ADAY_KOPUS_TURU = 4        /* Durgun hareket türünden farklı hareket türüne kopuş */
 } echo_aday_kokeni;
 
 /* ------------------------------------------------------------- aday hareket */
@@ -81,45 +91,24 @@ typedef struct echo_karar_adayi {
 	echo_el_olayi hareket;
 	echo_aday_kokeni koken;
 
-	uint64_t kaynak_zincir_no;      /* 0 ise keşif/sıçrama kaynaklı */
+	uint64_t kaynak_zincir_no;      /* 0 ise görsel keşif/kopuş kaynaklı */
 	uint64_t kaynak_halka_no;       /* Uyanan veya enkazdaki başlangıç/hareket halkası */
 	uint64_t sonuc_halka_no;        /* Hareket sonrasında değişimin gözlendiği halka */
-	size_t tekrar_sayisi;           /* Geçmişte gerçek değişimle gözlenme sayısı */
-	double gozlenen_degisim_orani;  /* Ortalama ham ekran değişim oranı */
-	double ham_yakinlik;            /* Uyanan zincir yakınlığı (varsa) */
-	size_t ardisik_bos_sayisi;      /* Bu hareketin üst üste karşılıksız kalma sayısı */
+	size_t tekrar_sayisi;           /* Yaşayan Parça 2 zincirlerinde doğrudan kanıt sayısı */
+	double gozlenen_degisim_orani;  /* İlgili zincir halkalarında gözlenen ham değişim oranı */
+	double ham_yakinlik;            /* Uyanan zincir yapısal yakınlığı (varsa) */
+	double gorsel_onem;             /* Parça 1 görsel değişim/köşe belirginliği */
+	size_t doygunluk_yuku;          /* Mevcut sahne içi tekrar + karşılıksızlık yorgunluğu */
 
-	double goreli_agirlik;          /* Dağılım-göreli birleşik ağırlık (> 0) */
-	double secim_olasiligi;         /* Normalize olasılık payı (her zaman > 0) */
+	double goreli_agirlik;          /* Doygunlukla dengelenmiş etkin çekiş (> 0) */
+	double cekis_payi;              /* Havuz içi normalize çekiş payı (her zaman > 0) */
 } echo_karar_adayi;
 
-/* ------------------------------------------- geçmiş eylem değişim istatistiği */
-
-/*
- * Her özgün hareketin (veya hareket türünün) bu daldaki budamasız, silmesiz
- * gözlenen geçmiş dağılımı. Sabit ödül/ceza puanı değil, doğrudan ham ekran
- * değişim ve karşılıksızlık sayımlarıdır.
- */
-typedef struct echo_hareket_dagilimi {
-	echo_el_olayi hareket;
-	uint64_t toplam_deneme;
-	uint64_t degisim_ureten_deneme;
-	uint64_t bos_deneme;
-	uint64_t ardisik_bos;
-	double toplam_degisim_orani;
-} echo_hareket_dagilimi;
-
-typedef struct echo_tur_dagilimi {
-	uint64_t toplam_deneme;
-	uint64_t degisim_ureten_deneme;
-	uint64_t bos_deneme;
-	uint64_t ardisik_bos;
-	double toplam_degisim_orani;
-} echo_tur_dagilimi;
+/* ------------------------------------------- geçmiş çözüm ve durgunluk ritmi */
 
 /*
  * Sabit eşiksiz, sistemin kendi geçmiş akışından türeyen değişim/durgunluk
- * ritim dağılımı.
+ * ritim kaydı (sadece eklemeli toplamlar; silme/budama/sabit pencere yok).
  */
 typedef struct echo_ritim_dagilimi {
 	uint64_t tamamlanan_seri_sayisi;  /* Gerçek değişimle sonlanan seri sayısı */
@@ -155,9 +144,9 @@ typedef struct echo_karar_kaydi {
 	uint64_t sonuc_halka_no;
 	echo_el_komut_turu kopulan_hareket_turu; /* Kopuşta terk edilen hareket türü */
 
-	/* Olasılık ve ritim anlık özeti (tüm değerler geçmiş dağılımdan göreli) */
-	double secilen_olasilik;
-	double goreli_kopma_olasiligi;
+	/* Gerilim ve ritim anlık özeti (tamamen kendi geçmiş akışına göreli) */
+	double secilen_cekis_payi;
+	double goreli_gerilim;
 	double gecmis_ortalama_bos_adim;
 	uint64_t anlik_ardisik_bos_adim;
 
@@ -190,13 +179,16 @@ typedef struct echo_dal {
 	/* Her dal kendi canlı Parça 2 bellek ağını taşır (silme/budama yok) */
 	echo_parca2_motor bellek;
 
-	/* Dalın kendi karar eğilimleri ve değişim/durgunluk ritmi */
+	/* Dalın kendi değişim/durgunluk ritmi (sayaç/kura tablosu yok) */
 	echo_ritim_dagilimi ritim;
-	echo_tur_dagilimi tur_dagilimlari[8]; /* echo_el_komut_turu aralığı */
 
-	echo_hareket_dagilimi *hareket_dagilimlari;
-	size_t hareket_dagilim_sayisi;
-	size_t hareket_dagilim_kapasitesi;
+	/* Gerçek görsel bağıl yönelim için son bilinen imleç konumu */
+	int imlec_biliniyor;
+	int32_t son_imlec_x;
+	int32_t son_imlec_y;
+
+	/* Son gerçek ekran değişiminin karar tarihçesindeki sınırı (silme yok) */
+	size_t son_degisim_karar_indisi;
 
 	/* Son karar / eylem sonrası değişim takibi */
 	int bekleyen_hareket_var;
@@ -239,9 +231,6 @@ typedef struct echo_parca3_motor {
 	size_t son_karar_dal_indisi;
 	size_t son_karar_indisi;
 
-	/* Olasılıksal seçim için dahili rastgelelik durumu (harici ML yok) */
-	uint64_t rastgele_durum[4];
-
 	/* Açık uçlu Sinaps -> El tepki çıkışı ve karar dinleyici kancaları */
 	echo_tepki_yayin_fn tepki_kancasi;
 	void *tepki_baglami;
@@ -256,9 +245,6 @@ int echo_parca3_baslat(echo_parca3_motor *m,
 		       int32_t ekran_yukseklik,
 		       echo_akis_modu akis_modu);
 void echo_parca3_yoket(echo_parca3_motor *m);
-
-/* Opsiyonel: testlerde tekrarlanabilir örnekleme için dahili üreteç tohumu */
-void echo_parca3_tohum_ayarla(echo_parca3_motor *m, uint64_t tohum);
 
 /* Açık uçlu akış kancaları (Standart ve Serbest mod uyumlu) */
 void echo_parca3_tepki_kancasi_tak(echo_parca3_motor *m,
@@ -285,13 +271,15 @@ const echo_zincir_halkasi *echo_parca3_el_hareketi_isle(echo_parca3_motor *m,
 							const echo_zaman *zaman_opsiyonel);
 
 /*
- * Parça 3 ana karar adımı:
+ * Parça 3 ana karar adımı (PRNG'siz, sayaç tablosuz):
  *   1. Aktif dalın Parça 2 uyanan zincirlerinden devam yollarını okur.
- *   2. Karşılıksız hareketler sürdüyse sabit eşiksiz göreli ritimle Kopuş veya
- *      Enkazdan deneme üretir.
- *   3. Aday havuzu üstünde determinizmi kıran, sıfıra kilitlenmeyen göreli
- *      olasılıksal seçim yapar.
- *   4. Tepki kancası takılıysa ham `el` protokol satırlarını Sinaps/El'e yayar.
+ *   2. Karşılıksız hareketler kendi geçmiş ritmini aştığında sabit eşiksiz
+ *      gerilimle Kopuş veya Enkazdan deneme havuzunu kurar.
+ *   3. Görsel keşif ve kopuş hareketlerini doğrudan Parça 1'in değişen
+ *      bölgeleri ve yapısal köşe noktalarından çıkarır.
+ *   4. Aday havuzu üstünde gerilim ve doygunluk dengesiyle (tek sabit cevaba
+ *      kilitlenmeden, hiçbir adayı sıfıra indirmeden) hareket seçer.
+ *   5. Tepki kancası takılıysa ham `el` protokol satırlarını Sinaps/El'e yayar.
  */
 const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 					      const echo_algi_paketi *son_paket_opsiyonel,
@@ -300,8 +288,8 @@ const echo_karar_kaydi *echo_parca3_karar_ver(echo_parca3_motor *m,
 /*
  * Sınırsız (N-yönlü) dallanma ve çoklu dal karıştırma:
  *   - Yapay anlık görüntü kimliği olmadan doğrudan canlı daldan yeni dal açar.
- *   - Sayı sınırı olmadan (3, 10, N) dalın Parça 2 zincirlerini ve karar
- *     eğilimlerini tek yeni dalda harmanlar; hiçbir kaynak dal silinmez.
+ *   - Sayı sınırı olmadan (3, 10, N) dalın Parça 2 zincirlerini ve ritim
+ *     geçmişini tek yeni dalda harmanlar; hiçbir kaynak dal silinmez.
  */
 int echo_parca3_dal_ac(echo_parca3_motor *m,
 		       size_t kaynak_dal_indisi,

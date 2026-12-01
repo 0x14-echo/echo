@@ -89,7 +89,6 @@ static void test_bolum_spam_yok_ve_cozucu_sarma(void)
 
 	assert(echo_parca4_baslat(&m, 320, 200, ECHO_AKIS_STANDART, dizin, 1) == 0);
 	m.otomatik_dallan = 0;
-	echo_parca3_tohum_ayarla(&m.p3, 1234567ULL);
 	echo_parca3_tepki_kancasi_tak(&m.p3, test_tepki_yakala, &ts);
 
 	t0 = test_zamani(0);

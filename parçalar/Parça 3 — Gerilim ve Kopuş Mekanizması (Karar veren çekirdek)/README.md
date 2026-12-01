@@ -1,6 +1,6 @@
-# Parça 3 — Karar, Kopuş ve Sınırsız (N-Yönlü) Dallanma Çekirdeği
+# Parça 3 — Gerilim, Kopuş ve Sınırsız (N-Yönlü) Dallanma Çekirdeği
 
-**echo** (`ML`) makine öğrenimi modelinin üçüncü katmanıdır. Mevcut **Parça 1** ve **Parça 2**'nin doğrudan üzerine oturur; sabit eşik, sabit katsayı, sabit süre penceresi, silme, budama, unutma, hazır ML/RL kütüphanesi veya yapay anlık görüntü kimliği bürokrasisi olmadan karar verir, kilitlenmeden kopar ve sınırsız (N-yönlü) dallanma / çoklu dal karıştırma yürütür.
+**echo** (`ML`) makine öğrenimi modelinin üçüncü katmanıdır. Mevcut **Parça 1** ve **Parça 2**'nin doğrudan üzerine oturur; PRNG zar atma, sayaç tablosuyla kura çekme, genelleme varsayımı, sabit eşik, sabit katsayı, sabit süre penceresi, silme, budama, unutma, hazır ML/RL kütüphanesi veya yapay anlık görüntü kimliği bürokrasisi olmadan karar verir, kilitlenmeden kopar ve sınırsız (N-yönlü) dallanma / çoklu dal karıştırma yürütür.
 
 ## Akış Kuralı ve Açık Uçlu Serbest Mod
 
@@ -12,11 +12,11 @@
 
 ## 5 Mekanizma
 
-1. **Uyanan zincirlerden yol okuma:** Parça 2'den gelen `Şu an uyanan zincirler` içindeki devam halkalarına (`SONRASINDA NE OLMUŞTU?`) bakarak şimdiki sahnede daha önce gerçek ekran değişimi üretmiş hareketleri aday havuzuna alır.
-2. **Determinizmi kıran olasılıksal seçim:** Sabit `en büyüğü seç` kilidine düşmeden, aday hareketler arasında geçmişteki değişim ve tekrar dağılımına göre göreli olasılıksal seçim yapar; hiçbir adayın ihtimalini sıfıra kilitlemez.
-3. **Kilitlenme ve boş hareketten kopuş (Sabit eşiksiz):** Ekranda yeni değişim üretmeyen karşılıksız hareketler sürdüğünde sabit eşik veya sabit süre penceresi olmadan sistemin kendi geçmiş akışındaki ortalama değişim/durgunluk ritmine göre göreli olarak aynı harekete kafa atmayı keser ve `Kopuş` (farklı hareket türüne sıçrama) ya da `Enkazdan deneme` (başka bir geçmiş sahnede gerçek değişim üretmiş hareketi deneme) üretir.
-4. **Sınırsız (N-yönlü) dallanma ve çoklu dal karıştırma:** Çalışma sırasında herhangi bir andan doğrudan canlı durum/zincir yapısından yeni dallar açar (`Yeni dal`); 2 dal sınırı olmadan 3, 10 veya N dalın Parça 2 zincirlerini ve karar eğilimlerini tek yeni dalda harmanlar (`Çoklu dal karıştırma`). Hiçbir dal, deneyim veya zincir silinmez.
-5. **Canlı görsel doğrulama (`--test-karar` + `./canli-test.sh`):** Sol tarafta canlı ekran ve yapılan/seçilen hareketi, sağ tarafta `Karar durumu`, `Seçilen hareket`, `Aktif dal`, kaynak uyanan zincir / enkaz ve olasılık dağılımını, alt şeritte canlı `Dal ağacı` ve son kararları gösteren pencere + MP4 kayıt modu.
+1. **Uyanan zincirlerden yol okuma:** Parça 2'den gelen `Şu an uyanan zincirler` içindeki devam halkalarına (`SONRASINDA NE OLMUŞTU?`) bakarak şimdiki sahnede daha önce gerçek ekran değişimi üretmiş hareketleri doğrudan yaşayan zincirden aday havuzuna alır (küresel sayaç tablosu ve genelleme varsayımı yok).
+2. **PRNG'siz görsel-yapısal keşif ve doygunluk çekişi:** Koordinat, bağıl yönelim, düğme ve tuş seçimi PRNG ile değil, doğrudan Parça 1'in değişen bölgeleri, yapısal köşe noktaları ve sahne-içi doygunluk yorgunluğuyla yapılır; doygunluk nedeniyle tek sabit cevaba kilitlenmez ve hiçbir adayın çekiş payı sıfıra inmez.
+3. **Kilitlenme ve boş hareketten kopuş (Sabit eşiksiz, zar atmasız):** Karşılıksız hareket serisi veya durgun süre, dalın kendi geçmiş çözüm ritminin ortalamasını aştığında zar atmadan ve sabit eşik kullanmadan doğrudan `Kopuş` (farklı hareket türüne sıçrama) ya da `Enkazdan deneme` (başka bir geçmiş zincirde gerçek değişim üretmiş hareketi deneme) havuzuna geçer.
+4. **Sınırsız (N-yönlü) dallanma ve çoklu dal karıştırma:** Çalışma sırasında herhangi bir andan doğrudan canlı durum/zincir yapısından yeni dallar açar (`Yeni dal`); 2 dal sınırı olmadan 3, 10 veya N dalın Parça 2 zincirlerini ve ritim geçmişini tek yeni dalda harmanlar (`Çoklu dal karıştırma`). Hiçbir dal, deneyim veya zincir silinmez.
+5. **Canlı görsel doğrulama (`--test-karar` + `./canli-test.sh`):** Gerçek masaüstü `goz` akışıyla sol tarafta canlı ekran ve yapılan/seçilen hareketi, sağ tarafta `Karar durumu`, `Seçilen hareket`, `Aktif dal`, kaynak uyanan zincir / enkaz ve aday çekiş dağılımını, alt şeritte canlı `Dal ağacı`nı gösterir.
 
 ## Derleme ve Test
 
