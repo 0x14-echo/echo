@@ -1,8 +1,17 @@
 *.o
 *.mp4
+/echo
 echo-parca1
 echo-parca1-asan
 echo-parca2
 echo-parca2-asan
+echo-parca3
+echo-parca3-asan
+echo-parca4
+echo-parca4-asan
 **/tests/test_parca1
 **/tests/test_parca2
+**/tests/test_parca3
+**/tests/test_parca4
+kayitlar/
+**/kayitlar/
