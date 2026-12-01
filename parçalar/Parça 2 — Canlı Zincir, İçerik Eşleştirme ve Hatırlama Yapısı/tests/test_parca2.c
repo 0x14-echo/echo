@@ -842,6 +842,201 @@ static void test_yon_farkli_ozdes_enerjili_parca_ayrimi(void)
 	echo_parca1_yoket(&p1);
 }
 
+/*
+ * Düzeltme 1 regresyon testi: Araya farklı bir sahne/olay girmeden aynı ekranın
+ * 90 ms önceki kendi karesini (veya ufak yerel hover + bağıl fare kaymasını)
+ * "eski an" diye çağırmadığını doğrular.
+ */
+static void test_araya_olay_girmeden_kendi_karesini_cagirmama(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare sahne_a;
+	echo_kare sahne_a_ufak;
+	echo_el_olayi kay;
+	echo_zaman taban = echo_zaman_simdi();
+	const echo_algi_paketi *pkt;
+
+	assert(echo_parca1_baslat(&p1, 240, 160, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&sahne_a, 240, 160) == 0);
+	assert(echo_kare_olustur(&sahne_a_ufak, 240, 160) == 0);
+
+	dikdortgen_boya(&sahne_a, 0, 0, 240, 160, 24, 28, 34);
+	dama_ciz(&sahne_a, 16, 16, 96, 96, 8);
+	dama_ciz(&sahne_a, 128, 24, 80, 80, 8);
+
+	/* Aynı sahnede sadece küçük bir yerel hover değişimi */
+	assert(echo_kare_kopyala(&sahne_a_ufak, &sahne_a) == 0);
+	dikdortgen_boya(&sahne_a_ufak, 212, 132, 12, 12, 220, 190, 40);
+	assert(echo_el_satir_ayristir("MOVE_REL 16 -16", &kay) == 1);
+
+	{
+		echo_zaman z0 = zaman_yap(taban.makine_ns, 0ULL);
+		echo_zaman z1 = zaman_yap(taban.makine_ns, 50000000ULL);
+		echo_zaman z2 = zaman_yap(taban.makine_ns, 90000000ULL);
+		echo_zaman z3 = zaman_yap(taban.makine_ns, 140000000ULL);
+		echo_zaman z4 = zaman_yap(taban.makine_ns, 180000000ULL);
+		echo_zaman z5 = zaman_yap(taban.makine_ns, 270000000ULL);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a, &z0);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+
+		assert(echo_parca1_el_olayi_isle(&p1, &kay, &z1) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &kay, &z1) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a_ufak, &z2);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a, &z3);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+
+		/* Yeni hareket (zincir bölünse bile arada farklı sahne yok!) */
+		assert(echo_parca1_el_olayi_isle(&p1, &kay, &z4) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &kay, &z4) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+
+		/* 90 ms sonra yine aynı A karesi: asla 90 ms önceki kendi karesini çağırmamalı */
+		pkt = echo_parca1_kare_degerlendir(&p1, &sahne_a, &z5);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+	}
+
+	echo_kare_yoket(&sahne_a_ufak);
+	echo_kare_yoket(&sahne_a);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
+/*
+ * Düzeltme 1 + Düzeltme 2 uçtan uca A -> B -> C -> A testi:
+ *   - A1 anında sağ taraf boş
+ *   - B1 anında (A üstünde açılan pencere/değişim) sağ taraf boş
+ *   - C1 anında (bambaşka pencere) sağ taraf boş
+ *   - Tekrar A'ya (A2) dönüldüğünde eski A uyanır ve devamındaki hareket + B
+ *     zaman çizgisinde kesintisiz bulunur.
+ */
+static void test_a_b_c_a_gecmis_ani_ve_sonrasi(void)
+{
+	echo_parca1_motor p1;
+	echo_parca2_motor p2;
+	echo_kare k_a;
+	echo_kare k_b;
+	echo_kare k_c;
+	echo_el_olayi har_ab;
+	echo_el_olayi har_bc;
+	echo_el_olayi har_ca;
+	echo_zaman taban = echo_zaman_simdi();
+	const echo_algi_paketi *pkt;
+	const echo_zincir_halkasi *h_a1;
+	const echo_zincir_halkasi *h_har_ab;
+	const echo_zincir_halkasi *h_b1;
+	uint64_t h_a1_no;
+	uint64_t h_har_ab_no;
+	uint64_t h_b1_no;
+
+	assert(echo_parca1_baslat(&p1, 240, 160, ECHO_AKIS_STANDART) == 0);
+	assert(echo_parca2_baslat(&p2, ECHO_AKIS_STANDART) == 0);
+	assert(echo_kare_olustur(&k_a, 240, 160) == 0);
+	assert(echo_kare_olustur(&k_b, 240, 160) == 0);
+	assert(echo_kare_olustur(&k_c, 240, 160) == 0);
+
+	/* A: Koyu ekran + sol üst ve orta dama dokusu */
+	dikdortgen_boya(&k_a, 0, 0, 240, 160, 22, 26, 32);
+	dama_ciz(&k_a, 16, 16, 80, 80, 8);
+	dama_ciz(&k_a, 120, 24, 64, 64, 8);
+
+	/* B: A'nın üstünde sağ altta yeni açılan menü/pencere */
+	assert(echo_kare_kopyala(&k_b, &k_a) == 0);
+	yatay_serit_ciz(&k_b, 144, 96, 80, 56, 6);
+
+	/* C: Bambaşka bir pencere (tüm ekran farklı dikey şerit yapısı) */
+	dikey_serit_ciz(&k_c, 0, 0, 240, 160, 10);
+
+	assert(echo_el_satir_ayristir("BTN_DOWN L", &har_ab) == 1);
+	assert(echo_el_satir_ayristir("KEY_DOWN 15", &har_bc) == 1);
+	assert(echo_el_satir_ayristir("KEY_DOWN 15", &har_ca) == 1);
+
+	/* 1. A ekranı */
+	{
+		echo_zaman z = zaman_yap(taban.makine_ns, 0ULL);
+		pkt = echo_parca1_kare_degerlendir(&p1, &k_a, &z);
+		h_a1 = echo_parca2_gozlem_ekle(&p2, pkt);
+		assert(h_a1 != NULL);
+		h_a1_no = h_a1->halka_no;
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+	}
+	/* 2. A -> B geçişi */
+	{
+		echo_zaman z_el = zaman_yap(taban.makine_ns, 2000000000ULL);
+		echo_zaman z_b = zaman_yap(taban.makine_ns, 2300000000ULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &har_ab, &z_el) == 0);
+		h_har_ab = echo_parca2_el_hareketi_ekle(&p2, &har_ab, &z_el);
+		assert(h_har_ab != NULL);
+		h_har_ab_no = h_har_ab->halka_no;
+		pkt = echo_parca1_kare_degerlendir(&p1, &k_b, &z_b);
+		h_b1 = echo_parca2_gozlem_ekle(&p2, pkt);
+		assert(h_b1 != NULL);
+		h_b1_no = h_b1->halka_no;
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+	}
+	/* 3. B -> C (bambaşka pencere) */
+	{
+		echo_zaman z_el = zaman_yap(taban.makine_ns, 5000000000ULL);
+		echo_zaman z_c = zaman_yap(taban.makine_ns, 5300000000ULL);
+		assert(echo_parca1_el_olayi_isle(&p1, &har_bc, &z_el) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &har_bc, &z_el) != NULL);
+		pkt = echo_parca1_kare_degerlendir(&p1, &k_c, &z_c);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+		/* C yabancı bir pencere: zorla A veya B ile eşleştirilmemeli */
+		assert(p2.son_hatirlama.uyanan_sayisi == 0);
+	}
+	/* 4. C -> tekrar A: eski A uyanmalı, devamındaki hareket (har_ab) ve B görünmeli! */
+	{
+		echo_zaman z_el = zaman_yap(taban.makine_ns, 9000000000ULL);
+		echo_zaman z_a2 = zaman_yap(taban.makine_ns, 9300000000ULL);
+		size_t ti;
+		int har_ab_bulundu = 0;
+		int b1_bulundu = 0;
+
+		assert(echo_parca1_el_olayi_isle(&p1, &har_ca, &z_el) == 0);
+		assert(echo_parca2_el_hareketi_ekle(&p2, &har_ca, &z_el) != NULL);
+		pkt = echo_parca1_kare_degerlendir(&p1, &k_a, &z_a2);
+		assert(echo_parca2_gozlem_ekle(&p2, pkt) != NULL);
+
+		assert(p2.son_hatirlama.uyanan_sayisi >= 1);
+		assert(p2.son_hatirlama.uyananlar[0].en_yakin_halka_no == h_a1_no);
+
+		/* Zaman çizgisinde eski A'nın hemen ardından har_ab ve B gelmeli */
+		for (ti = 0; ti < p2.zaman_cizgisi_sayisi; ti++) {
+			if (p2.zaman_cizgisi[ti].halka_no == h_a1_no) {
+				size_t j;
+				for (j = ti + 1; j < p2.zaman_cizgisi_sayisi; j++) {
+					if (p2.zaman_cizgisi[j].halka_no == h_har_ab_no) {
+						har_ab_bulundu = 1;
+					} else if (p2.zaman_cizgisi[j].halka_no == h_b1_no) {
+						b1_bulundu = 1;
+						break;
+					}
+				}
+				break;
+			}
+		}
+		assert(har_ab_bulundu == 1);
+		assert(b1_bulundu == 1);
+	}
+
+	echo_kare_yoket(&k_c);
+	echo_kare_yoket(&k_b);
+	echo_kare_yoket(&k_a);
+	echo_parca2_yoket(&p2);
+	echo_parca1_yoket(&p1);
+}
+
 int main(void)
 {
 	test_zaman_hizalama_ve_sira_disi_varis();
@@ -862,6 +1057,10 @@ int main(void)
 	printf("  [GEÇTİ] Kriter 5b: Çoklu zincir/halka (12 zincir, 240 halka) sıfır silme doğrulaması\n");
 	test_budamasiz_buyume_serbest_mod_ve_turkce_cikti();
 	printf("  [GEÇTİ] Kriter 6 : Açık uçlu serbest mod, budamasız büyüme ve arı Türkçe çıktı denetimi\n");
+	test_araya_olay_girmeden_kendi_karesini_cagirmama();
+	printf("  [GEÇTİ] Kriter 7a: Araya farklı sahne/olay girmeden 90 ms önceki anlık kendi karesini çağırmama\n");
+	test_a_b_c_a_gecmis_ani_ve_sonrasi();
+	printf("  [GEÇTİ] Kriter 7b: Tek akışta A -> B -> C -> A gerçek geçmiş anı ve sonrası doğrulaması\n");
 	printf("echo Parça 2: tüm ASan/UBSan doğrulama testleri başarıyla geçti.\n");
 	return 0;
 }

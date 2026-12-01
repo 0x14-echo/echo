@@ -18,7 +18,7 @@ PARCA1_CEK := "$(PARCA1_SRC)/echo_zaman.c" \
 PARCA2_CEK := src/echo_parca2.c src/echo_parca2_yazdir.c
 TUM_C      := src/main.c src/echo_test_zincir.c $(PARCA2_CEK) $(PARCA1_CEK)
 
-.PHONY: all asan test test-zincir clean
+.PHONY: all asan test test-zincir canli clean
 
 all: echo-parca2
 
@@ -38,6 +38,9 @@ test: tests/test_parca2
 
 test-zincir: echo-parca2
 	./echo-parca2 --test-zincir
+
+canli: echo-parca2
+	./canli-test.sh
 
 clean:
 	rm -f echo-parca2 echo-parca2-asan tests/test_parca2 *.o

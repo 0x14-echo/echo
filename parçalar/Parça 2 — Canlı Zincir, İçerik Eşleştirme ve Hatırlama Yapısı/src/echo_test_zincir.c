@@ -912,6 +912,48 @@ static void hareket_kisa_metin(const echo_el_olayi *olay, char *tampon, size_t b
 
 /* --------------------- varsayılan metrik-boğuntusuz sade görsel görünüm */
 
+static const echo_zincir_halkasi *zc_halka_getir(const echo_parca2_motor *p2, size_t ti)
+{
+	const echo_zaman_cizgisi_girdisi *g;
+
+	if (p2 == NULL || ti >= p2->zaman_cizgisi_sayisi) {
+		return NULL;
+	}
+	g = &p2->zaman_cizgisi[ti];
+	if (g->zincir_indisi >= p2->zincir_sayisi ||
+	    g->halka_indisi >= p2->zincirler[g->zincir_indisi].halka_sayisi) {
+		return NULL;
+	}
+	return &p2->zincirler[g->zincir_indisi].halkalar[g->halka_indisi];
+}
+
+static const echo_zincir_halkasi *aradaki_baskin_hareketi_bul(const echo_parca2_motor *p2,
+							      size_t ti_bas,
+							      size_t ti_bit)
+{
+	const echo_zincir_halkasi *ilk = NULL;
+	size_t ti;
+
+	if (p2 == NULL || ti_bas >= ti_bit || ti_bit > p2->zaman_cizgisi_sayisi) {
+		return NULL;
+	}
+	for (ti = ti_bas; ti < ti_bit; ti++) {
+		const echo_zincir_halkasi *h = zc_halka_getir(p2, ti);
+		if (h == NULL || h->tur != ECHO_HALKA_HAREKET || !h->hareket_mevcut) {
+			continue;
+		}
+		if (ilk == NULL) {
+			ilk = h;
+		}
+		if (h->hareket.tur == ECHO_EL_BTN_DOWN ||
+		    h->hareket.tur == ECHO_EL_KEY_DOWN ||
+		    h->hareket.tur == ECHO_EL_MOVE_ABS) {
+			return h;
+		}
+	}
+	return ilk;
+}
+
 static void sade_gorunum_ciz(cairo_t *cr, double pw, double ph,
 			     int32_t ekran_g, int32_t ekran_y,
 			     const uint8_t *onizleme_bgra,
@@ -1094,79 +1136,172 @@ static void sade_gorunum_ciz(cairo_t *cr, double pw, double ph,
 		cairo_show_text(cr, "Zorla eşleştirme yapılmıyor; yaşanan her an hafızada saklanıyor.");
 	} else {
 		const echo_uyanan_zincir *u = &p2->son_hatirlama.uyananlar[0];
-		const echo_deneyim_zinciri *uz =
-			(u->zincir_indisi < p2->zincir_sayisi) ? &p2->zincirler[u->zincir_indisi] : NULL;
 		const echo_zincir_halkasi *eski_h = NULL;
-		const echo_zincir_halkasi *aradaki_har = NULL;
-		const echo_zincir_halkasi *sonuc_h = NULL;
-		int sonuc_sonraki_mi = 1;
+		const echo_zincir_halkasi *sonraki_h = NULL;
+		const echo_zincir_halkasi *sonraki_har = NULL;
+		const echo_zincir_halkasi *onceki_h = NULL;
+		const echo_zincir_halkasi *onceki_har = NULL;
+		size_t ti_eski = p2->zaman_cizgisi_sayisi;
+		size_t ti_simdi = p2->zaman_cizgisi_sayisi;
+		size_t ti;
 		uint64_t ne_kadar_once = 0;
 
-		if (uz != NULL) {
-			size_t hi;
-			size_t eski_idx = uz->halka_sayisi;
-			int baglamdan_cozuldu = 0;
+		/* Küresel zaman çizgisinde hatırlanan eski anı ve şimdiki son gözlemi bul */
+		for (ti = p2->zaman_cizgisi_sayisi; ti > 0; ti--) {
+			const echo_zincir_halkasi *th = zc_halka_getir(p2, ti - 1);
+			if (th == NULL) {
+				continue;
+			}
+			if (ti_simdi == p2->zaman_cizgisi_sayisi &&
+			    th->tur == ECHO_HALKA_GOZLEM && th->gozlem_mevcut) {
+				ti_simdi = ti - 1;
+			}
+			if (eski_h == NULL && th->halka_no == u->en_yakin_halka_no) {
+				eski_h = th;
+				ti_eski = ti - 1;
+			}
+		}
 
-			for (hi = 0; hi < uz->halka_sayisi; hi++) {
-				if (uz->halkalar[hi].halka_no == u->en_yakin_halka_no) {
-					eski_h = &uz->halkalar[hi];
-					eski_idx = hi;
+		if (eski_h != NULL && eski_h->gozlem_mevcut && ti_eski < ti_simdi) {
+			/*
+			 * Düzeltme 2 — SONRASINDA NE OLMUŞTU?:
+			 *   Eski andan sonra (şimdiki ana girmeden) araya giren ilk bambaşka
+			 *   sahne (ti_vadi) bulunur. Eğer eski an ile o bambaşka sahne arasında
+			 *   (ör. A -> B -> C akışında B!) eski andan belirgin ayrışan bir ara
+			 *   sahne varsa öncelikle o (B) gösterilir; yoksa doğrudan ilk farklı
+			 *   devam sahnesi gösterilir.
+			 */
+			size_t ti_vadi = ti_simdi;
+			size_t ti_sonraki = ti_simdi;
+			double en_dusuk_yakinlik = 1.0;
+
+			for (ti = ti_eski + 1; ti < ti_simdi; ti++) {
+				const echo_zincir_halkasi *cand = zc_halka_getir(p2, ti);
+				if (cand == NULL || cand->tur != ECHO_HALKA_GOZLEM ||
+				    !cand->gozlem_mevcut) {
+					continue;
+				}
+				if (echo_parca2_sahne_baska_baglam_mi(&eski_h->gozlem.genel_sahne,
+								      &cand->gozlem.genel_sahne)) {
+					ti_vadi = ti;
 					break;
 				}
 			}
 
-			/* Dallanan zincirde uyanan halka önceki ana zincirin başlangıç bağlamı olabilir */
-			if (eski_h == NULL && uz->baslangic_baglam_halka_var &&
-			    uz->baslangic_baglam_zincir_indisi < p2->zincir_sayisi) {
-				const echo_deneyim_zinciri *bz =
-					&p2->zincirler[uz->baslangic_baglam_zincir_indisi];
-				if (uz->baslangic_baglam_halka_indisi < bz->halka_sayisi &&
-				    bz->halkalar[uz->baslangic_baglam_halka_indisi].halka_no == u->en_yakin_halka_no) {
-					eski_h = &bz->halkalar[uz->baslangic_baglam_halka_indisi];
-					baglamdan_cozuldu = 1;
-				}
-			}
+			/*
+			 * Eski an ile ti_vadi arasındaki gerçek ara aşamayı (ör. A -> B -> C'de B)
+			 * sabit eşik olmadan, eski an ile ti_vadi arasındaki ölçülen orta nokta
+			 * üzerinden seç: A içi ufak kıpırtılar elenir, gerçek B penceresi yakalanır;
+			 * B zaten tam ayrı bir sahne ise doğrudan ti_vadi (B) gösterilir.
+			 */
+			if (ti_vadi < ti_simdi) {
+				const echo_zincir_halkasi *vadi_h = zc_halka_getir(p2, ti_vadi);
+				double y_vadi = (vadi_h != NULL && vadi_h->gozlem_mevcut)
+					? echo_parca2_icerik_yakinligi(&eski_h->gozlem.genel_sahne,
+								       &vadi_h->gozlem.genel_sahne).ham_yakinlik_derecesi
+					: 0.0;
+				double orta_nokta = (1.0 + y_vadi) / 2.0;
 
-			/* O eski andan sonra gelen hareket ve sonraki gözlem görüntüsünü bul */
-			if (baglamdan_cozuldu || eski_idx < uz->halka_sayisi) {
-				size_t basla = baglamdan_cozuldu ? 0u : (eski_idx + 1u);
-				for (hi = basla; hi < uz->halka_sayisi; hi++) {
-					if (aradaki_har == NULL &&
-					    uz->halkalar[hi].tur == ECHO_HALKA_HAREKET &&
-					    uz->halkalar[hi].hareket_mevcut) {
-						aradaki_har = &uz->halkalar[hi];
-					} else if (uz->halkalar[hi].tur == ECHO_HALKA_GOZLEM &&
-						   uz->halkalar[hi].gozlem_mevcut) {
-						sonuc_h = &uz->halkalar[hi];
-						break;
+				for (ti = ti_eski + 1; ti < ti_vadi; ti++) {
+					const echo_zincir_halkasi *cand = zc_halka_getir(p2, ti);
+					echo_yakinlik_olcusu yo;
+					if (cand == NULL || cand->tur != ECHO_HALKA_GOZLEM ||
+					    !cand->gozlem_mevcut) {
+						continue;
+					}
+					yo = echo_parca2_icerik_yakinligi(&eski_h->gozlem.genel_sahne,
+									  &cand->gozlem.genel_sahne);
+					if (yo.ham_yakinlik_derecesi <= orta_nokta &&
+					    yo.ham_yakinlik_derecesi < en_dusuk_yakinlik) {
+						en_dusuk_yakinlik = yo.ham_yakinlik_derecesi;
+						sonraki_h = cand;
+						ti_sonraki = ti;
 					}
 				}
-				/* Eğer uyanan an o zincirin son gözlemiyse, öncesindeki hareket ve önceki görüntüyü göster */
-				if (sonuc_h == NULL && !baglamdan_cozuldu) {
-					sonuc_sonraki_mi = 0;
-					aradaki_har = NULL;
-					for (hi = eski_idx; hi > 0; hi--) {
-						const echo_zincir_halkasi *cand = &uz->halkalar[hi - 1];
-						if (aradaki_har == NULL &&
-						    cand->tur == ECHO_HALKA_HAREKET &&
-						    cand->hareket_mevcut) {
-							aradaki_har = cand;
-						} else if (sonuc_h == NULL &&
-							   cand->tur == ECHO_HALKA_GOZLEM &&
-							   cand->gozlem_mevcut) {
-							sonuc_h = cand;
+				if (sonraki_h == NULL && vadi_h != NULL) {
+					sonraki_h = vadi_h;
+					ti_sonraki = ti_vadi;
+					/* Yeni bir El hareketi başlamadan önce pencere açılışı tam oturduysa onu göster */
+					for (ti = ti_vadi + 1; ti < ti_simdi; ti++) {
+						const echo_zincir_halkasi *nh = zc_halka_getir(p2, ti);
+						if (nh == NULL) {
+							continue;
+						}
+						if (nh->tur == ECHO_HALKA_HAREKET) {
+							break;
+						}
+						if (nh->tur != ECHO_HALKA_GOZLEM || !nh->gozlem_mevcut) {
+							continue;
+						}
+						if (!echo_parca2_sahne_baska_baglam_mi(
+							&vadi_h->gozlem.genel_sahne,
+							&nh->gozlem.genel_sahne) &&
+						    echo_parca2_sahne_baska_baglam_mi(
+							&eski_h->gozlem.genel_sahne,
+							&nh->gozlem.genel_sahne)) {
+							sonraki_h = nh;
+							ti_sonraki = ti;
+						} else {
 							break;
 						}
 					}
-					if (sonuc_h == NULL && uz->baslangic_baglam_halka_var &&
-					    uz->baslangic_baglam_zincir_indisi < p2->zincir_sayisi) {
-						const echo_deneyim_zinciri *bz =
-							&p2->zincirler[uz->baslangic_baglam_zincir_indisi];
-						if (uz->baslangic_baglam_halka_indisi < bz->halka_sayisi &&
-						    bz->halkalar[uz->baslangic_baglam_halka_indisi].gozlem_mevcut) {
-							sonuc_h = &bz->halkalar[uz->baslangic_baglam_halka_indisi];
+				}
+			} else {
+				for (ti = ti_eski + 1; ti < ti_simdi; ti++) {
+					const echo_zincir_halkasi *cand = zc_halka_getir(p2, ti);
+					echo_yakinlik_olcusu yo;
+					if (cand == NULL || cand->tur != ECHO_HALKA_GOZLEM ||
+					    !cand->gozlem_mevcut) {
+						continue;
+					}
+					yo = echo_parca2_icerik_yakinligi(&eski_h->gozlem.genel_sahne,
+									  &cand->gozlem.genel_sahne);
+					if (yo.ham_yakinlik_derecesi < en_dusuk_yakinlik) {
+						en_dusuk_yakinlik = yo.ham_yakinlik_derecesi;
+						sonraki_h = cand;
+						ti_sonraki = ti;
+					}
+				}
+			}
+
+			if (sonraki_h != NULL && ti_sonraki > ti_eski) {
+				sonraki_har = aradaki_baskin_hareketi_bul(p2, ti_eski + 1, ti_sonraki);
+			}
+
+			/* ÖNCESİNDE NE VARDI?: Eski andan önceki ilk farklı sahne */
+			{
+				size_t ti_onceki = ti_eski;
+				const echo_zincir_halkasi *yedek_onceki = NULL;
+				size_t ti_yedek = ti_eski;
+
+				for (ti = ti_eski; ti > 0; ti--) {
+					const echo_zincir_halkasi *cand = zc_halka_getir(p2, ti - 1);
+					if (cand == NULL || cand->tur != ECHO_HALKA_GOZLEM ||
+					    !cand->gozlem_mevcut) {
+						continue;
+					}
+					if (echo_parca2_sahne_baska_baglam_mi(&eski_h->gozlem.genel_sahne,
+									      &cand->gozlem.genel_sahne)) {
+						onceki_h = cand;
+						ti_onceki = ti - 1;
+						break;
+					}
+					if (yedek_onceki == NULL) {
+						echo_yakinlik_olcusu yo = echo_parca2_icerik_yakinligi(
+							&eski_h->gozlem.genel_sahne,
+							&cand->gozlem.genel_sahne);
+						if (yo.ham_yakinlik_derecesi < 1.0) {
+							yedek_onceki = cand;
+							ti_yedek = ti - 1;
 						}
 					}
+				}
+				if (onceki_h == NULL && yedek_onceki != NULL) {
+					onceki_h = yedek_onceki;
+					ti_onceki = ti_yedek;
+				}
+				if (onceki_h != NULL && ti_onceki < ti_eski) {
+					onceki_har = aradaki_baskin_hareketi_bul(p2, ti_onceki + 1, ti_eski);
 				}
 			}
 		}
@@ -1186,79 +1321,182 @@ static void sade_gorunum_ciz(cairo_t *cr, double pw, double ph,
 		cairo_show_text(cr, satir);
 
 		{
-			double kh = (orta_h - 102.0) / 2.0;
-			double kw = (kh * (double)ekran_g) / (double)ekran_y;
-			double kx = sag_x + (sag_w - kw) / 2.0;
+			double kh1 = (orta_h - 102.0) / 2.0;
+			double kw1 = (kh1 * (double)ekran_g) / (double)ekran_y;
+			double kx1 = sag_x + (sag_w - kw1) / 2.0;
 			double ky1 = orta_y + 32.0;
-			double ara_y = ky1 + kh + 22.0;
-			double ky2 = ara_y + 26.0;
 
 			if (goruntu_arsivi_ac_bgra(arsiv, u->en_yakin_halka_no,
 						   arsiv->gecici_bgra, ekran_g, ekran_y)) {
 				bgra_kutuya_ciz(cr, arsiv->gecici_bgra, ekran_g, ekran_y,
-						kx, ky1, kw, kh,
+						kx1, ky1, kw1, kh1,
 						(eski_h != NULL && eski_h->gozlem_mevcut) ? &eski_h->gozlem : NULL,
 						0, 0, 0);
 			} else {
 				cairo_set_source_rgb(cr, 0.05, 0.07, 0.11);
-				cairo_rectangle(cr, kx, ky1, kw, kh);
+				cairo_rectangle(cr, kx1, ky1, kw1, kh1);
 				cairo_fill(cr);
 			}
 
-			/* Orta bağ: o an ne yapılmıştı? */
-			cairo_select_font_face(cr, "DejaVu Sans",
-					       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-			cairo_set_font_size(cr, 12.5);
-			cairo_set_source_rgb(cr, 1.0, 0.84, 0.36);
-			if (aradaki_har != NULL) {
-				char hm[96];
-				echo_el_olay_metin(&aradaki_har->hareket, hm, sizeof(hm));
-				snprintf(satir, sizeof(satir),
-					 sonuc_sonraki_mi ? "Ardından yapılan: %s" : "Buna yol açan: %s",
-					 hm);
-			} else if (u->hareket_ortusmesi_var) {
-				char hm[96];
-				echo_el_olay_metin(&u->ortusen_hareket, hm, sizeof(hm));
-				snprintf(satir, sizeof(satir), "O anki hareket: %s", hm);
-			} else {
-				snprintf(satir, sizeof(satir),
-					 sonuc_sonraki_mi ? "Ardından olan değişim:" : "Öncesindeki görüntü:");
-			}
-			cairo_move_to(cr, sag_x + 12.0, ara_y);
-			cairo_show_text(cr, satir);
+			if (onceki_h != NULL && sonraki_h != NULL) {
+				/* İkisi birden varsa: Sol alt ÖNCESİNDE NE VARDI?, Sağ alt SONRASINDA NE OLMUŞTU? */
+				double kart_w = (sag_w - 36.0) / 2.0;
+				double sol_kx = sag_x + 12.0;
+				double sag_kx = sol_kx + kart_w + 12.0;
+				double bas_y = ky1 + kh1 + 22.0;
+				double har_y = bas_y + 16.0;
+				double img_y = har_y + 8.0;
+				double img_h = orta_y + orta_h - img_y - 10.0;
+				double img_w = (img_h * (double)ekran_g) / (double)ekran_y;
+				if (img_w > kart_w) {
+					img_w = kart_w;
+					img_h = (img_w * (double)ekran_y) / (double)ekran_g;
+				}
 
-			/* Alt başlık + sonuç/önceki anın GERÇEK görüntüsü */
-			cairo_select_font_face(cr, "DejaVu Sans",
-					       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-			cairo_set_font_size(cr, 12.0);
-			cairo_set_source_rgb(cr, 0.62, 0.86, 1.0);
-			if (sonuc_h != NULL) {
-				uint64_t fark_ns = (eski_h != NULL)
-					? (sonuc_sonraki_mi
-						? (sonuc_h->zaman.tekduze_ns >= eski_h->zaman.tekduze_ns
-							? sonuc_h->zaman.tekduze_ns - eski_h->zaman.tekduze_ns : 0ULL)
-						: (eski_h->zaman.tekduze_ns >= sonuc_h->zaman.tekduze_ns
-							? eski_h->zaman.tekduze_ns - sonuc_h->zaman.tekduze_ns : 0ULL))
-					: 0ULL;
-				sure_kisa_bicimle(fark_ns, sure_metni, sizeof(sure_metni));
-				snprintf(satir, sizeof(satir),
-					 sonuc_sonraki_mi ? "ARDINDAN NE OLMUŞTU?  (%s sonra)"
-							  : "ÖNCESİNDE NE VARDI?  (%s önce)",
-					 sure_metni);
-				cairo_move_to(cr, sag_x + 12.0, ky2 - 6.0);
-				cairo_show_text(cr, satir);
+				/* Sol kart: ÖNCESİNDE NE VARDI? */
+				{
+					uint64_t f_ns = (eski_h->zaman.tekduze_ns >= onceki_h->zaman.tekduze_ns)
+						? (eski_h->zaman.tekduze_ns - onceki_h->zaman.tekduze_ns) : 0ULL;
+					sure_kisa_bicimle(f_ns, sure_metni, sizeof(sure_metni));
+					kirp_baslat(cr, sol_kx, bas_y - 14.0, kart_w, img_y - bas_y + img_h + 18.0);
+					cairo_select_font_face(cr, "DejaVu Sans",
+							       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+					cairo_set_font_size(cr, 11.5);
+					cairo_set_source_rgb(cr, 0.62, 0.84, 1.0);
+					snprintf(satir, sizeof(satir), "ÖNCESİNDE NE VARDI? (%s önce)", sure_metni);
+					cairo_move_to(cr, sol_kx, bas_y);
+					cairo_show_text(cr, satir);
 
-				if (goruntu_arsivi_ac_bgra(arsiv, sonuc_h->halka_no,
-							   arsiv->gecici_bgra, ekran_g, ekran_y)) {
-					bgra_kutuya_ciz(cr, arsiv->gecici_bgra, ekran_g, ekran_y,
-							kx, ky2, kw, kh,
-							sonuc_h->gozlem_mevcut ? &sonuc_h->gozlem : NULL,
-							0, 0, 0);
+					cairo_select_font_face(cr, "DejaVu Sans",
+							       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+					cairo_set_font_size(cr, 10.5);
+					cairo_set_source_rgb(cr, 0.96, 0.82, 0.42);
+					if (onceki_har != NULL) {
+						char hm[96];
+						echo_el_olay_metin(&onceki_har->hareket, hm, sizeof(hm));
+						snprintf(satir, sizeof(satir), "Önceki: %s", hm);
+					} else {
+						snprintf(satir, sizeof(satir), "Önceki sahneden geliş:");
+					}
+					cairo_move_to(cr, sol_kx, har_y);
+					cairo_show_text(cr, satir);
+
+					if (goruntu_arsivi_ac_bgra(arsiv, onceki_h->halka_no,
+								   arsiv->gecici_bgra, ekran_g, ekran_y)) {
+						bgra_kutuya_ciz(cr, arsiv->gecici_bgra, ekran_g, ekran_y,
+								sol_kx + (kart_w - img_w) / 2.0, img_y,
+								img_w, img_h,
+								onceki_h->gozlem_mevcut ? &onceki_h->gozlem : NULL,
+								0, 0, 0);
+					}
+					cairo_restore(cr);
+				}
+
+				/* Sağ kart: SONRASINDA NE OLMUŞTU? */
+				{
+					uint64_t f_ns = (sonraki_h->zaman.tekduze_ns >= eski_h->zaman.tekduze_ns)
+						? (sonraki_h->zaman.tekduze_ns - eski_h->zaman.tekduze_ns) : 0ULL;
+					sure_kisa_bicimle(f_ns, sure_metni, sizeof(sure_metni));
+					kirp_baslat(cr, sag_kx, bas_y - 14.0, kart_w, img_y - bas_y + img_h + 18.0);
+					cairo_select_font_face(cr, "DejaVu Sans",
+							       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+					cairo_set_font_size(cr, 11.5);
+					cairo_set_source_rgb(cr, 0.36, 0.96, 0.66);
+					snprintf(satir, sizeof(satir), "SONRASINDA NE OLMUŞTU? (%s sonra)", sure_metni);
+					cairo_move_to(cr, sag_kx, bas_y);
+					cairo_show_text(cr, satir);
+
+					cairo_select_font_face(cr, "DejaVu Sans",
+							       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+					cairo_set_font_size(cr, 10.5);
+					cairo_set_source_rgb(cr, 1.0, 0.86, 0.38);
+					if (sonraki_har != NULL) {
+						char hm[96];
+						echo_el_olay_metin(&sonraki_har->hareket, hm, sizeof(hm));
+						snprintf(satir, sizeof(satir), "Ardından: %s", hm);
+					} else if (u->hareket_ortusmesi_var) {
+						char hm[96];
+						echo_el_olay_metin(&u->ortusen_hareket, hm, sizeof(hm));
+						snprintf(satir, sizeof(satir), "O an: %s", hm);
+					} else {
+						snprintf(satir, sizeof(satir), "Ardından gelen sahne:");
+					}
+					cairo_move_to(cr, sag_kx, har_y);
+					cairo_show_text(cr, satir);
+
+					if (goruntu_arsivi_ac_bgra(arsiv, sonraki_h->halka_no,
+								   arsiv->gecici_bgra, ekran_g, ekran_y)) {
+						bgra_kutuya_ciz(cr, arsiv->gecici_bgra, ekran_g, ekran_y,
+								sag_kx + (kart_w - img_w) / 2.0, img_y,
+								img_w, img_h,
+								sonraki_h->gozlem_mevcut ? &sonraki_h->gozlem : NULL,
+								0, 0, 0);
+					}
+					cairo_restore(cr);
 				}
 			} else {
-				cairo_move_to(cr, sag_x + 12.0, ky2 + 24.0);
-				cairo_set_source_rgb(cr, 0.70, 0.78, 0.86);
-				cairo_show_text(cr, "Bu an o deneyimin tek görsel adımıydı.");
+				/* Tek alt kart: SONRASINDA NE OLMUŞTU? (öncelikli) veya ÖNCESİNDE NE VARDI? */
+				const echo_zincir_halkasi *tek_h = (sonraki_h != NULL) ? sonraki_h : onceki_h;
+				const echo_zincir_halkasi *tek_har = (sonraki_h != NULL) ? sonraki_har : onceki_har;
+				int sonraki_mi = (sonraki_h != NULL);
+				double ara_y = ky1 + kh1 + 22.0;
+				double ky2 = ara_y + 26.0;
+
+				cairo_select_font_face(cr, "DejaVu Sans",
+						       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+				cairo_set_font_size(cr, 12.5);
+				cairo_set_source_rgb(cr, 1.0, 0.84, 0.36);
+				if (tek_har != NULL) {
+					char hm[96];
+					echo_el_olay_metin(&tek_har->hareket, hm, sizeof(hm));
+					snprintf(satir, sizeof(satir),
+						 sonraki_mi ? "Ardından yapılan: %s" : "Buna yol açan: %s",
+						 hm);
+				} else if (u->hareket_ortusmesi_var) {
+					char hm[96];
+					echo_el_olay_metin(&u->ortusen_hareket, hm, sizeof(hm));
+					snprintf(satir, sizeof(satir), "O anki hareket: %s", hm);
+				} else {
+					snprintf(satir, sizeof(satir),
+						 sonraki_mi ? "Ardından olan değişim:" : "Öncesindeki görüntü:");
+				}
+				cairo_move_to(cr, sag_x + 12.0, ara_y);
+				cairo_show_text(cr, satir);
+
+				cairo_select_font_face(cr, "DejaVu Sans",
+						       CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+				cairo_set_font_size(cr, 12.5);
+				if (sonraki_mi) {
+					cairo_set_source_rgb(cr, 0.36, 0.96, 0.66);
+				} else {
+					cairo_set_source_rgb(cr, 0.62, 0.86, 1.0);
+				}
+				if (tek_h != NULL && eski_h != NULL) {
+					uint64_t fark_ns = sonraki_mi
+						? (tek_h->zaman.tekduze_ns >= eski_h->zaman.tekduze_ns
+							? tek_h->zaman.tekduze_ns - eski_h->zaman.tekduze_ns : 0ULL)
+						: (eski_h->zaman.tekduze_ns >= tek_h->zaman.tekduze_ns
+							? eski_h->zaman.tekduze_ns - tek_h->zaman.tekduze_ns : 0ULL);
+					sure_kisa_bicimle(fark_ns, sure_metni, sizeof(sure_metni));
+					snprintf(satir, sizeof(satir),
+						 sonraki_mi ? "SONRASINDA NE OLMUŞTU?  (%s sonra)"
+							    : "ÖNCESİNDE NE VARDI?  (%s önce)",
+						 sure_metni);
+					cairo_move_to(cr, sag_x + 12.0, ky2 - 6.0);
+					cairo_show_text(cr, satir);
+
+					if (goruntu_arsivi_ac_bgra(arsiv, tek_h->halka_no,
+								   arsiv->gecici_bgra, ekran_g, ekran_y)) {
+						bgra_kutuya_ciz(cr, arsiv->gecici_bgra, ekran_g, ekran_y,
+								kx1, ky2, kw1, kh1,
+								tek_h->gozlem_mevcut ? &tek_h->gozlem : NULL,
+								0, 0, 0);
+					}
+				} else {
+					cairo_move_to(cr, sag_x + 12.0, ky2 + 24.0);
+					cairo_set_source_rgb(cr, 0.70, 0.78, 0.86);
+					cairo_show_text(cr, "Bu an o deneyimin tek görsel adımıydı.");
+				}
 			}
 		}
 	}

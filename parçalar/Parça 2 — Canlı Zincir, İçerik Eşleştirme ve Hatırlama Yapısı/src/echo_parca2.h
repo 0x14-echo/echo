@@ -297,6 +297,14 @@ echo_yakinlik_olcusu echo_parca2_icerik_yakinligi(const echo_yapisal_icerik *onc
 						  const echo_yapisal_icerik *sonraki);
 
 /*
+ * İki sahnenin sabit eşik veya sabit süre olmadan Parça 1 yapısal içeriği
+ * üzerinden birbirinden ayrılmış farklı sahneler olup olmadığını bildirir
+ * (değişen yapısal içerik, korunan ortak yapısal içerikten fazlaysa 1 döner).
+ */
+int echo_parca2_sahne_baska_baglam_mi(const echo_yapisal_icerik *a,
+				      const echo_yapisal_icerik *b);
+
+/*
  * Parça 1'den gelen gerçek algı paketini zaman çizgisine yerleştirir, geçmiş
  * halkalarla sabit eşiksiz içerik eşleştirmesi yapar, Eylem öncesiyle
  * karşılaştırma varsa ilgili geçmiş halkayı geriye dönük zenginleştirir ve

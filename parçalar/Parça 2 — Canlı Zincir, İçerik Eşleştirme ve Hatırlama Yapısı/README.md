@@ -35,13 +35,19 @@ make clean        # Derleme çıktılarını temizler
 
 ### 1. Gerçek Biyolojik Akışla Canlı Doğrulama Kipi (`--test-zincir`)
 
-Gerçek zamanlı çift iş parçacıklı (`Göz` okuyucu + ayrı `El` `pthread` kuyruğu) mimariyle çalışır: `El` iş parçacığı kendi kanalından gelen her ham hareketi gerçekleştiği nanosaniyede `Makine zamanı` ile damgalayıp kilit serbest hızlı kuyruğa iletir; `Göz` akışı yalnızca gerçek `goz` organından beslenir.
+Gerçek zamanlı çift iş parçacıklı (`Göz` okuyucu + ayrı `El` `pthread` kuyruğu) mimariyle çalışır: `El` iş parçacığı kendi kanalından gelen her ham hareketi gerçekleştiği nanosaniyede `Makine zamanı` ile damgalayıp hızlı kuyruğa iletir; `Göz` akışı yalnızca gerçek `goz` organından beslenir.
 
 ```bash
-# Gerçek goz + sinaps + el biyolojik akışına doğrudan bağlayarak:
-../../../goz/goz -s 1 -i -f 15 | ./echo-parca2 --test-zincir --ekran 1920x1200 --el-kanal /yol/el.fifo --video parca2_test_zincir.mp4
+# Tek satırla canlı sınama (gerçek goz organını doğrudan bağlar; A -> B -> C -> A ile kendi elinle dene):
+./canli-test.sh
 
-# Ayrı Göz ve El FIFO kanallarıyla:
+# Aynı şekilde make hedefiyle:
+make canli
+
+# İsteğe bağlı: gerçek goz -> sinaps -> el kapalı döngüsüyle:
+./canli-test.sh --otomatik-el
+
+# Ayrı Göz ve El FIFO kanallarıyla manuel çalıştırma:
 ./echo-parca2 --test-zincir --ekran 1920x1200 --goz-kanal /yol/goz.fifo --el-kanal /yol/el.fifo --video parca2_test_zincir.mp4
 ```
 
